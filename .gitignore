@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+venv/
+.env
+ge_reports/
+.DS_Store
+agents.egg-info
