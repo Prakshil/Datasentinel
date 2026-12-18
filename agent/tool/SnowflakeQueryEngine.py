@@ -96,9 +96,9 @@ class SnowflakeQueryEngine:
         # Check required parameters
         for param_name, env_var in required_params.items():
             value = os.getenv(env_var)
-            if not value:
+            if not value or not value.strip():
                 raise ValueError(f"Required environment variable {env_var} is not set")
-            params[param_name] = value
+            params[param_name] = value if param_name == "password" else value.strip()
         
         # Add optional parameters if available
         for param_name, env_var in optional_params.items():
@@ -157,6 +157,14 @@ class SnowflakeQueryEngine:
                 except Exception as e:
                     self.logger.warning(f"Error closing connection: {str(e)}")
     
+    def close(self) -> None:
+        """Close any held connection state; safe to call multiple times."""
+        if getattr(self, "_connection", None) is not None:
+            try:
+                self._connection.close()
+            finally:
+                self._connection = None
+
     def test_connection(self) -> Dict[str, Any]:
         """
         Test the Snowflake connection and return connection details.
@@ -169,7 +177,13 @@ class SnowflakeQueryEngine:
                 cursor = conn.cursor()
                 cursor.execute("SELECT CURRENT_VERSION() as version, CURRENT_WAREHOUSE() as warehouse, CURRENT_DATABASE() as database, CURRENT_SCHEMA() as schema, CURRENT_ROLE() as role")
                 result = cursor.fetchone()
-                
+                if not result:
+                    return {
+                        "success": False,
+                        "message": "Connection failed: empty response from server",
+                        "details": None,
+                    }
+
                 return {
                     "success": True,
                     "message": "Connection successful",
@@ -225,9 +239,10 @@ class SnowflakeQueryEngine:
                     df = pd.DataFrame()
                 
                 # Format return data based on requested format
-                if return_format.lower() == "dataframe":
+                fmt = (return_format or "dict").lower()
+                if fmt == "dataframe":
                     data = df
-                elif return_format.lower() == "list":
+                elif fmt == "list":
                     data = results
                 else:  # default to dict
                     data = df.to_dict('records') if not df.empty else []

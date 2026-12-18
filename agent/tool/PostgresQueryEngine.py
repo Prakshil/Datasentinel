@@ -18,6 +18,7 @@ Connection settings (env or .env):
 
 import logging
 import os
+import re
 from contextlib import contextmanager
 from typing import Any, Dict, List
 from urllib.parse import quote_plus
@@ -29,6 +30,9 @@ from psycopg import sql
 
 from agent.tool.SampleRideBookingData import COLUMNS, TABLE_NAME, sample_ridebooking_rows
 
+_SCHEMA_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+_RESERVED_SCHEMAS = {"pg_catalog", "information_schema"}
+
 
 class PostgresQueryEngine:
     """Execute SQL against PostgreSQL using psycopg 3."""
@@ -38,9 +42,9 @@ class PostgresQueryEngine:
         load_dotenv()
 
         self.dsn = dsn or self._load_dsn()
-        self.schema = (schema or os.getenv("POSTGRES_SCHEMA") or "public").strip()
-        if not self.schema:
-            raise ValueError("POSTGRES_SCHEMA cannot be empty")
+        raw_schema = schema or os.getenv("POSTGRES_SCHEMA") or "public"
+        self.schema = self._validate_schema(raw_schema)
+        self._connection = None
 
         log_level = os.environ.get("LOG_LEVEL", "ERROR").upper()
         numeric_level = getattr(logging, log_level, logging.ERROR)
@@ -54,6 +58,33 @@ class PostgresQueryEngine:
     # ------------------------------------------------------------------
     # Connection helpers
     # ------------------------------------------------------------------
+    @staticmethod
+    def _validate_schema(raw_schema: str) -> str:
+        """Validate POSTGRES_SCHEMA as a safe, non-reserved PostgreSQL identifier."""
+        cleaned = raw_schema.strip()
+        if not cleaned:
+            raise ValueError("POSTGRES_SCHEMA cannot be empty")
+        if len(cleaned) > 63:
+            raise ValueError("POSTGRES_SCHEMA cannot exceed 63 characters")
+        if not _SCHEMA_IDENTIFIER_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid POSTGRES_SCHEMA: unsafe characters in {raw_schema!r}"
+            )
+        lowered = cleaned.lower()
+        if lowered in _RESERVED_SCHEMAS or lowered.startswith("pg_"):
+            raise ValueError(
+                f"Invalid POSTGRES_SCHEMA: reserved schema {cleaned!r}"
+            )
+        return cleaned
+
+    def close(self) -> None:
+        """Close any held connection state; safe to call multiple times."""
+        if getattr(self, "_connection", None) is not None:
+            try:
+                self._connection.close()
+            finally:
+                self._connection = None
+
     @staticmethod
     def _load_dsn() -> str:
         """Build a DSN from POSTGRES_DSN/DATABASE_URL or discrete env vars."""
@@ -102,11 +133,17 @@ class PostgresQueryEngine:
             yield connection
         except Exception:
             if connection is not None:
-                connection.rollback()
+                try:
+                    connection.rollback()
+                except Exception as rb_exc:  # noqa: BLE001
+                    self.logger.warning("Rollback failed: %s", rb_exc)
             raise
         finally:
             if connection is not None:
-                connection.close()
+                try:
+                    connection.close()
+                except Exception as close_exc:  # noqa: BLE001
+                    self.logger.warning("Error closing connection: %s", close_exc)
 
     # ------------------------------------------------------------------
     # Sample data
@@ -221,9 +258,10 @@ class PostgresQueryEngine:
                         df = pd.DataFrame()
                 connection.commit()
 
-            if return_format.lower() == "dataframe":
+            fmt = (return_format or "dict").lower()
+            if fmt == "dataframe":
                 data = df
-            elif return_format.lower() == "list":
+            elif fmt == "list":
                 data = rows
             else:
                 data = df.to_dict("records") if not df.empty else []
@@ -259,7 +297,7 @@ class PostgresQueryEngine:
     ) -> Dict[str, Any]:
         """Return column metadata for one table."""
         try:
-            effective_schema = (schema or self.schema).strip()
+            effective_schema = schema.strip() if schema and schema.strip() else self.schema
             query = """
                 SELECT
                     c.column_name AS COLUMN_NAME,
@@ -306,7 +344,7 @@ class PostgresQueryEngine:
     def list_tables(self, schema: str, database: str) -> Dict[str, Any]:
         """List base tables, excluding PostgreSQL system schemas."""
         try:
-            effective_schema = (schema or self.schema).strip()
+            effective_schema = schema.strip() if schema and schema.strip() else self.schema
             query = """
                 SELECT
                     t.table_catalog AS DATABASE_NAME,

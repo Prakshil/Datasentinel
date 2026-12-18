@@ -403,3 +403,235 @@ def test_postgres_live_end_to_end_smoke(monkeypatch, tmp_path):
     assert profile["success"] is True
     assert profile["row_count"] == 100
     assert profile["column_count"] == 21
+
+
+@pytest.mark.parametrize(
+    "bad_schema",
+    [
+        "   ",
+        "public; DROP TABLE users",
+        "bad schema",
+        "bad'schema",
+        'bad"schema',
+        "123invalid",
+        "pg_catalog",
+        "pg_temp_1",
+        "information_schema",
+        "a" * 64,
+    ],
+)
+def test_postgres_schema_validation_rejects_empty_and_unsafe_values(
+    mocker, monkeypatch, bad_schema
+):
+    module = _mock_load_dotenv(mocker)
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://u:p@localhost:5432/datasentinel")
+    monkeypatch.setenv("POSTGRES_SCHEMA", bad_schema)
+    monkeypatch.setenv("POSTGRES_BOOTSTRAP_SAMPLE", "false")
+
+    with pytest.raises(ValueError):
+        module.PostgresQueryEngine()
+
+
+def test_postgres_schema_validation_rejects_whitespace_constructor_arg(
+    mocker, monkeypatch
+):
+    module = _mock_load_dotenv(mocker)
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://u:p@localhost:5432/datasentinel")
+    monkeypatch.setenv("POSTGRES_BOOTSTRAP_SAMPLE", "false")
+
+    with pytest.raises(ValueError):
+        module.PostgresQueryEngine(schema="   ")
+
+
+def test_postgres_close_is_idempotent(engine):
+    engine.close()
+    engine.close()
+
+
+def test_postgres_rollback_on_query_error_and_connection_close(mocker, engine):
+    connection, cursor = _fake_connection(mocker)
+    # First execute is SET search_path (succeeds), second is user SQL (fails).
+    cursor.execute.side_effect = [None, RuntimeError("syntax error at or near FROM")]
+    mocker.patch.object(engine, "_connect", return_value=connection)
+
+    result = engine.execute_query("SELECT FROM", "invalid SQL", "dict")
+
+    assert result["success"] is False
+    assert "syntax error" in result["error"]
+    assert connection.commit.call_count == 1
+    connection.rollback.assert_called_once()
+    connection.close.assert_called_once()
+
+
+def test_postgres_rollback_error_does_not_mask_original_sql_error(mocker, engine):
+    connection, cursor = _fake_connection(mocker)
+    cursor.execute.side_effect = RuntimeError("permission denied for schema analytics")
+    connection.rollback.side_effect = RuntimeError("connection already closed")
+    mocker.patch.object(engine, "_connect", return_value=connection)
+
+    result = engine.execute_query("SELECT 1", "search_path fails", "dict")
+
+    assert result["success"] is False
+    assert "permission denied" in result["error"]
+    connection.rollback.assert_called_once()
+    connection.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "return_format, expected_type",
+    [("dict", list), ("dataframe", pd.DataFrame), ("list", list)],
+)
+def test_postgres_execute_query_empty_result_set(
+    mocker, engine, return_format, expected_type
+):
+    connection, cursor = _fake_connection(mocker)
+    cursor.description = [
+        SimpleNamespace(name="BOOKING_ID"),
+        SimpleNamespace(name="Booking Status"),
+    ]
+    cursor.fetchall.return_value = []
+    mocker.patch.object(
+        engine, "_get_connection", return_value=_fake_context(mocker, connection)
+    )
+
+    result = engine.execute_query(
+        'SELECT "BOOKING_ID", "Booking Status" FROM "RIDEBOOKING" WHERE 1 = 0',
+        "empty rows",
+        return_format,
+    )
+
+    assert result["success"] is True
+    assert result["row_count"] == 0
+    assert result["columns"] == ["BOOKING_ID", "Booking Status"]
+    assert isinstance(result["data"], expected_type)
+    assert len(result["data"]) == 0
+
+
+def test_postgres_execute_query_ddl_with_no_description(mocker, engine):
+    connection, cursor = _fake_connection(mocker)
+    cursor.description = None
+    mocker.patch.object(
+        engine, "_get_connection", return_value=_fake_context(mocker, connection)
+    )
+
+    result = engine.execute_query("CREATE TEMP TABLE t (id INT)", "ddl", "dict")
+
+    assert result["success"] is True
+    assert result["row_count"] == 0
+    assert result["columns"] == []
+    assert result["data"] == []
+
+
+# ---------------------------------------------------------------------------
+# SnowflakeQueryEngine mocked connection/query error handling
+# ---------------------------------------------------------------------------
+
+
+def _setup_snowflake_env(monkeypatch):
+    monkeypatch.setenv("SNOWFLAKE_ACCOUNT", "acct123.us-east-1")
+    monkeypatch.setenv("SNOWFLAKE_USER", "tester")
+    monkeypatch.setenv("SNOWFLAKE_PASSWORD", "pat-token")
+    monkeypatch.setenv("SNOWFLAKE_WAREHOUSE", "COMPUTE_WH")
+    monkeypatch.setenv("SNOWFLAKE_DATABASE", "ANALYTICS")
+    monkeypatch.setenv("SNOWFLAKE_SCHEMA", "PUBLIC")
+
+
+def test_snowflake_missing_or_blank_credentials_raise(mocker, monkeypatch):
+    sf_module = importlib.import_module("agent.tool.SnowflakeQueryEngine")
+    mocker.patch.object(sf_module, "load_dotenv", lambda: None)
+    for var in ("SNOWFLAKE_ACCOUNT", "SNOWFLAKE_USER", "SNOWFLAKE_PASSWORD"):
+        monkeypatch.delenv(var, raising=False)
+
+    with pytest.raises(ValueError, match="SNOWFLAKE_ACCOUNT"):
+        sf_module.SnowflakeQueryEngine()
+
+    _setup_snowflake_env(monkeypatch)
+    monkeypatch.setenv("SNOWFLAKE_PASSWORD", "   ")
+    with pytest.raises(ValueError, match="SNOWFLAKE_PASSWORD"):
+        sf_module.SnowflakeQueryEngine()
+
+
+def test_snowflake_connection_failure_returns_structured_error(mocker, monkeypatch):
+    sf_module = importlib.import_module("agent.tool.SnowflakeQueryEngine")
+    mocker.patch.object(sf_module, "load_dotenv", lambda: None)
+    _setup_snowflake_env(monkeypatch)
+    mocker.patch.object(
+        sf_module.snowflake.connector,
+        "connect",
+        side_effect=RuntimeError("250001: Could not connect to Snowflake"),
+    )
+
+    sf_engine = sf_module.SnowflakeQueryEngine()
+    conn_result = sf_engine.test_connection()
+    query_result = sf_engine.execute_query("SELECT 1", "health check", "dict")
+
+    assert conn_result["success"] is False
+    assert "250001" in conn_result["message"]
+    assert conn_result["details"] is None
+
+    assert query_result["success"] is False
+    assert "250001" in query_result["error"]
+    assert query_result["data"] is None
+    assert query_result["row_count"] == 0
+
+
+def test_snowflake_query_error_closes_connection_and_returns_error(
+    mocker, monkeypatch
+):
+    sf_module = importlib.import_module("agent.tool.SnowflakeQueryEngine")
+    mocker.patch.object(sf_module, "load_dotenv", lambda: None)
+    _setup_snowflake_env(monkeypatch)
+
+    connection = mocker.MagicMock()
+    cursor = mocker.MagicMock()
+    cursor.execute.side_effect = RuntimeError("SQL compilation error: invalid identifier")
+    connection.cursor.return_value = cursor
+    mocker.patch.object(
+        sf_module.snowflake.connector, "connect", return_value=connection
+    )
+
+    sf_engine = sf_module.SnowflakeQueryEngine()
+    result = sf_engine.execute_query("SELECT bad_col FROM t", "bad query", "dict")
+
+    assert result["success"] is False
+    assert "SQL compilation error" in result["error"]
+    assert result["data"] is None
+    connection.close.assert_called_once()
+
+
+def test_snowflake_test_connection_empty_fetchone_and_metadata_validation(
+    mocker, monkeypatch
+):
+    sf_module = importlib.import_module("agent.tool.SnowflakeQueryEngine")
+    mocker.patch.object(sf_module, "load_dotenv", lambda: None)
+    _setup_snowflake_env(monkeypatch)
+
+    connection = mocker.MagicMock()
+    cursor = mocker.MagicMock()
+    cursor.fetchone.return_value = None
+    cursor.fetchall.return_value = []
+    connection.cursor.return_value = cursor
+    mocker.patch.object(
+        sf_module.snowflake.connector, "connect", return_value=connection
+    )
+
+    sf_engine = sf_module.SnowflakeQueryEngine()
+    conn_result = sf_engine.test_connection()
+    assert conn_result["success"] is False
+    assert conn_result["details"] is None
+
+    empty_res = sf_engine.execute_query("SELECT 1 WHERE 1=0", "empty", "dict")
+    assert empty_res["success"] is True
+    assert empty_res["row_count"] == 0
+    assert empty_res["data"] == []
+
+    bad_info = sf_engine.get_table_info("RIDEBOOKING; DROP TABLE x", "PUBLIC", "")
+    assert bad_info["success"] is False
+    assert "unsafe characters" in bad_info["error"]
+
+    bad_list = sf_engine.list_tables("PUBLIC--comment", "")
+    assert bad_list["success"] is False
+    assert "unsafe characters" in bad_list["error"]
+
+    sf_engine.close()
+    sf_engine.close()

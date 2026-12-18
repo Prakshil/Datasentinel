@@ -16,6 +16,7 @@ conflicting status flags), so the full workflow can run without a cloud account.
 
 import logging
 import os
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List
@@ -25,6 +26,20 @@ import pandas as pd
 from dotenv import load_dotenv
 
 from agent.tool.SampleRideBookingData import sample_ridebooking_rows
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: Dict[Path, threading.RLock] = {}
+
+
+def _get_path_lock(db_path: Path) -> threading.RLock:
+    """Return a process-wide reentrant lock for a file-backed DuckDB path."""
+    resolved = db_path.resolve()
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[resolved] = lock
+        return lock
 
 
 class DuckDBQueryEngine:
@@ -41,17 +56,22 @@ class DuckDBQueryEngine:
         """Initialize the engine and bootstrap sample data when needed."""
         load_dotenv()
 
-        configured_path = db_path or os.getenv("DUCKDB_PATH")
+        raw_path = db_path if db_path is not None else os.getenv("DUCKDB_PATH")
+        configured_path = raw_path.strip() if isinstance(raw_path, str) else ""
         self._memory = configured_path == ":memory:"
         self._memory_connection = None
-        if configured_path:
-            self.db_path = Path(configured_path).expanduser()
-        else:
-            self.db_path = Path("data") / "datasentinel.duckdb"
-        if not self._memory:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        else:
+        if self._memory:
+            self.db_path = Path(":memory:")
+            self._lock = threading.RLock()
             self._memory_connection = duckdb.connect(":memory:")
+        else:
+            self.db_path = (
+                Path(configured_path).expanduser()
+                if configured_path
+                else Path("data") / "datasentinel.duckdb"
+            )
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._lock = _get_path_lock(self.db_path)
 
         log_level = os.environ.get("LOG_LEVEL", "ERROR").upper()
         numeric_level = getattr(logging, log_level, logging.ERROR)
@@ -72,26 +92,28 @@ class DuckDBQueryEngine:
 
     @contextmanager
     def _get_connection(self):
-        """Yield a connection and close file-backed connections afterward."""
-        if self._memory:
-            if self._memory_connection is None:
-                self._memory_connection = duckdb.connect(":memory:")
-            yield self._memory_connection
-            return
+        """Yield a serialized connection and close file-backed connections afterward."""
+        with self._lock:
+            if self._memory:
+                if self._memory_connection is None:
+                    self._memory_connection = duckdb.connect(":memory:")
+                yield self._memory_connection
+                return
 
-        connection = None
-        try:
-            connection = self._connect()
-            yield connection
-        finally:
-            if connection is not None:
-                connection.close()
+            connection = None
+            try:
+                connection = self._connect()
+                yield connection
+            finally:
+                if connection is not None:
+                    connection.close()
 
     def close(self) -> None:
-        """Close the persistent in-memory DuckDB connection if open."""
-        if self._memory_connection is not None:
-            self._memory_connection.close()
-            self._memory_connection = None
+        """Close the persistent in-memory DuckDB connection if open (idempotent)."""
+        with self._lock:
+            if self._memory_connection is not None:
+                self._memory_connection.close()
+                self._memory_connection = None
 
     # ------------------------------------------------------------------
     # Sample data
@@ -112,7 +134,7 @@ class DuckDBQueryEngine:
             if not exists:
                 connection.execute(
                     f'''
-                    CREATE TABLE "{self.SAMPLE_TABLE}" (
+                    CREATE TABLE IF NOT EXISTS "{self.SAMPLE_TABLE}" (
                         "DATE" DATE,
                         "TIME" TIME,
                         "BOOKING_ID" VARCHAR,
@@ -184,9 +206,10 @@ class DuckDBQueryEngine:
                     columns = []
                     df = pd.DataFrame()
 
-            if return_format.lower() == "dataframe":
+            fmt = (return_format or "dict").lower()
+            if fmt == "dataframe":
                 data = df
-            elif return_format.lower() == "list":
+            elif fmt == "list":
                 data = rows
             else:
                 data = df.to_dict("records") if not df.empty else []
