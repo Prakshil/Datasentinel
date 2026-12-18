@@ -10,12 +10,12 @@ This package contains all the specialized agents for data quality analysis:
 - Orchestrator: Coordinates all agents
 """
 
-from .PlannerAgent import PlannerAgent
 from .DataAgent import DataAgent
 from .DataProfilingAgent import DataProfilingAgent
-from .SummarizerAgent import SummarizerAgent
-from .ReportAgent import ReportAgent
 from .Orchestrator import Orchestrator
+from .PlannerAgent import PlannerAgent
+from .ReportAgent import ReportAgent
+from .SummarizerAgent import SummarizerAgent
 
 __all__ = [
     'PlannerAgent',

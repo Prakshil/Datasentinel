@@ -1,5 +1,5 @@
 import os
-from typing import Optional
+from typing import Any, Optional, cast
 
 from autogen_core.models import ModelInfo
 from autogen_ext.models.openai import OpenAIChatCompletionClient
@@ -54,18 +54,21 @@ class ModelFactory:
 
         # For non-OpenAI models (OpenRouter, Ollama, etc.), autogen_ext requires
         # an explicit model_info dict since it cannot look up capabilities automatically.
-        model_info = None
+        model_info: Optional[ModelInfo] = None
         if not is_openai_model:
-            model_info = ModelInfo(
-                vision=settings.model_supports_vision,
-                function_calling=settings.model_supports_function_calling,
-                json_output=settings.model_supports_json_output,
-                family=settings.model_family,
-                structured_output=settings.model_supports_structured_output,
-                context_window=settings.model_context_window,
+            model_info = cast(
+                ModelInfo,
+                {
+                    "vision": settings.model_supports_vision,
+                    "function_calling": settings.model_supports_function_calling,
+                    "json_output": settings.model_supports_json_output,
+                    "family": settings.model_family,
+                    "structured_output": settings.model_supports_structured_output,
+                    "context_window": settings.model_context_window,
+                },
             )
 
-        kwargs = {"model": resolved_model, "api_key": api_key}
+        kwargs: dict[str, Any] = {"model": resolved_model, "api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
         if model_info is not None:

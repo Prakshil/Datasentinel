@@ -79,9 +79,10 @@ class PostgresQueryEngine:
 
     def close(self) -> None:
         """Close any held connection state; safe to call multiple times."""
-        if getattr(self, "_connection", None) is not None:
+        conn = getattr(self, "_connection", None)
+        if conn is not None:
             try:
-                self._connection.close()
+                conn.close()
             finally:
                 self._connection = None
 
@@ -104,12 +105,15 @@ class PostgresQueryEngine:
                 + ", ".join(missing)
             )
 
+        user = required["POSTGRES_USER"] or ""
+        password = required["POSTGRES_PASSWORD"] or ""
+        dbname = required["POSTGRES_DB"] or ""
         host = os.getenv("POSTGRES_HOST", "localhost")
         port = os.getenv("POSTGRES_PORT", "5432")
         return (
-            f"postgresql://{quote_plus(required['POSTGRES_USER'])}:"
-            f"{quote_plus(required['POSTGRES_PASSWORD'])}@{host}:{port}/"
-            f"{quote_plus(required['POSTGRES_DB'])}"
+            f"postgresql://{quote_plus(user)}:"
+            f"{quote_plus(password)}@{host}:{port}/"
+            f"{quote_plus(dbname)}"
         )
 
     def _connect(self):
@@ -259,6 +263,7 @@ class PostgresQueryEngine:
                 connection.commit()
 
             fmt = (return_format or "dict").lower()
+            data: Any
             if fmt == "dataframe":
                 data = df
             elif fmt == "list":

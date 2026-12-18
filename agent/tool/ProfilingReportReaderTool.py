@@ -14,9 +14,9 @@ Features:
 
 import json
 import logging
-from typing import Dict, Any
-from pathlib import Path
 import os
+from pathlib import Path
+from typing import Any, Dict
 
 
 class ProfilingReportReaderTool:

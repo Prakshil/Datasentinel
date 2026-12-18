@@ -4,14 +4,12 @@ import importlib
 import json
 from pathlib import Path
 
-import pytest
-from autogen_agentchat.messages import StructuredMessage, TextMessage, ToolCallSummaryMessage
+from autogen_agentchat.messages import TextMessage
 
-from agent.DataAgent import DataAgent, DataAgentReport
+from agent.DataAgent import DataAgentReport
 from agent.Orchestrator import Orchestrator, extract_structured_output
 from agent.tool.DuckDBQueryEngine import DuckDBQueryEngine
 from agent.tool.SampleRideBookingData import COLUMNS, TABLE_NAME
-
 
 # ---------------------------------------------------------------------------
 # C6: DuckDB :memory: retains seeded sample data across calls

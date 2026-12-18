@@ -1,8 +1,10 @@
 from typing import Any, Optional
 
-from agent.tool.SnowflakeDataProfilingTool import SnowflakeDataProfilingTool
-from agent.tool.QueryEngineFactory import get_backend_label
 from autogen_core.tools import FunctionTool
+
+from agent.tool.QueryEngineFactory import get_backend_label
+from agent.tool.SnowflakeDataProfilingTool import SnowflakeDataProfilingTool
+
 
 class SnowflakeDataProfilingToolFactory:
     """
@@ -46,5 +48,7 @@ class SnowflakeDataProfilingToolFactory:
                 correlations, and quality scores.""",
                 strict=True
             )
-        except ImportError:
-            raise ImportError("autogen-core is required. Install with: pip install autogen-core")
+        except ImportError as exc:
+            raise ImportError(
+                "autogen-core is required. Install with: pip install autogen-core"
+            ) from exc

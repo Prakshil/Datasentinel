@@ -1,0 +1,9 @@
+# Development, testing, linting, and security audit dependencies
+pytest>=9.0.0
+pytest-asyncio>=1.0.0
+pytest-mock>=3.14.0
+ruff>=0.8.0
+mypy>=1.13.0
+pip-audit>=2.7.0
+pandas-stubs>=2.2.0
+PyYAML>=6.0.0

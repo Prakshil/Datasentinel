@@ -38,7 +38,6 @@ from agent.ReportAgent import ReportAgent, ReportResponse
 from agent.SummarizerAgent import DataQualityAgentReport, DataQualityIssue
 from WorkflowRunner import run_data_quality_analysis
 
-
 # ---------------------------------------------------------------------------
 # Deterministic fake ChatCompletionClient driving real tools and agents
 # ---------------------------------------------------------------------------

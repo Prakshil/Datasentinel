@@ -13,7 +13,6 @@ import pytest
 from agent.tool.ProfilingReportReaderTool import ProfilingReportReaderTool
 from agent.tool.SnowflakeQueryEngine import SnowflakeQueryEngine
 
-
 # ---------------------------------------------------------------------------
 # S2 / H2: ProfilingReportReaderTool path containment, suffix, and size caps
 # ---------------------------------------------------------------------------

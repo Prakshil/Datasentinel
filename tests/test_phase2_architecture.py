@@ -9,7 +9,6 @@ import pytest
 
 from agent.tool.DuckDBQueryEngine import DuckDBQueryEngine
 
-
 # ---------------------------------------------------------------------------
 # 1. Central Settings (agent/config.py)
 # ---------------------------------------------------------------------------
@@ -225,7 +224,6 @@ def test_tool_factories_accept_injected_query_engine(mocker, tmp_path):
 
 def test_orchestrator_reuses_injected_model_engine_and_schema(mocker, tmp_path):
     from agent.config import Settings
-    from agent.Orchestrator import Orchestrator
 
     orch_mod = importlib.import_module("agent.Orchestrator")
     planner_mod = importlib.import_module("agent.PlannerAgent")

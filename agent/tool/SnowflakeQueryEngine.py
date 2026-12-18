@@ -22,15 +22,16 @@ To obtain a PAT token, log into Snowflake and generate one from your user profil
 
 """
 
+import logging
 import os
 import re
-import logging
-from typing import Dict, Any, Optional, List
 from contextlib import contextmanager
+from typing import Any, Dict
+
 import pandas as pd
 import snowflake.connector
-from snowflake.connector import DictCursor
 from dotenv import load_dotenv
+from snowflake.connector import DictCursor
 
 _SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_$.\- ]+$")
 
@@ -91,7 +92,7 @@ class SnowflakeQueryEngine:
             'role': 'SNOWFLAKE_ROLE'
         }
         
-        params = {}
+        params: Dict[str, Any] = {}
         
         # Check required parameters
         for param_name, env_var in required_params.items():
@@ -159,9 +160,10 @@ class SnowflakeQueryEngine:
     
     def close(self) -> None:
         """Close any held connection state; safe to call multiple times."""
-        if getattr(self, "_connection", None) is not None:
+        conn = getattr(self, "_connection", None)
+        if conn is not None:
             try:
-                self._connection.close()
+                conn.close()
             finally:
                 self._connection = None
 
@@ -240,6 +242,7 @@ class SnowflakeQueryEngine:
                 
                 # Format return data based on requested format
                 fmt = (return_format or "dict").lower()
+                data: Any
                 if fmt == "dataframe":
                     data = df
                 elif fmt == "list":

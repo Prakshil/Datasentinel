@@ -5,8 +5,9 @@ This module provides a factory class that wraps ProfilingReportReaderTool method
 as AutoGen FunctionTools, enabling agents to read and consume JSON profiling reports.
 """
 
-from agent.tool.ProfilingReportReaderTool import ProfilingReportReaderTool
 from autogen_core.tools import FunctionTool
+
+from agent.tool.ProfilingReportReaderTool import ProfilingReportReaderTool
 
 
 class ProfilingReportReaderToolFactory:
@@ -45,5 +46,7 @@ class ProfilingReportReaderToolFactory:
                 along with metadata about the file.""",
                 strict=True
             )
-        except ImportError:
-            raise ImportError("autogen-core is required. Install with: pip install autogen-core")
+        except ImportError as exc:
+            raise ImportError(
+                "autogen-core is required. Install with: pip install autogen-core"
+            ) from exc

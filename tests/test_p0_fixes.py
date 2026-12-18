@@ -20,16 +20,17 @@ from autogen_agentchat.messages import (
     ToolCallSummaryMessage,
 )
 
+from agent.DataAgent import DataAgentReport
+from agent.DataProfilingAgent import DataProfilingReport
+from agent.Orchestrator import Orchestrator, extract_structured_output
+from agent.PlannerAgent import DataQualityPlan, ProfilingTask, QueryTask
+from agent.ReportAgent import ReportResponse
+from agent.SummarizerAgent import DataQualityAgentReport
+from agent.tool.SnowflakeQueryEngine import SnowflakeQueryEngine
+
 # `agent/__init__.py` rebinds `agent.Orchestrator` to the class, so resolve the
 # actual module explicitly for patching.
 orchestrator_module = importlib.import_module("agent.Orchestrator")
-from agent.Orchestrator import Orchestrator, extract_structured_output
-from agent.PlannerAgent import DataQualityPlan, ProfilingTask, QueryTask
-from agent.DataAgent import DataAgentReport
-from agent.DataProfilingAgent import DataProfilingReport
-from agent.SummarizerAgent import DataQualityAgentReport
-from agent.ReportAgent import ReportResponse
-from agent.tool.SnowflakeQueryEngine import SnowflakeQueryEngine
 
 
 # ---------------------------------------------------------------------------

@@ -1,8 +1,8 @@
 """HTML sanitizer for ReportAgent outputs before saving or downloading."""
 
+import re
 from html import escape
 from html.parser import HTMLParser
-import re
 
 _BLOCKED_TAGS = {"script", "iframe", "object", "embed", "applet", "base", "form"}
 _VOID_TAGS = {

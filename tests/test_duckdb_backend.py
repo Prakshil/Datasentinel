@@ -5,8 +5,8 @@ and mocked factories.
 """
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import importlib
+from concurrent.futures import ThreadPoolExecutor
 
 import duckdb
 import pandas as pd

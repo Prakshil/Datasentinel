@@ -30,7 +30,7 @@ from autogen_agentchat.messages import (
 )
 from autogen_agentchat.teams import RoundRobinGroupChat
 from autogen_agentchat.ui import Console
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from agent.config import Settings
 from agent.DataAgent import DataAgent, DataAgentReport
@@ -42,7 +42,6 @@ from agent.ReportAgent import ReportAgent, ReportResponse
 from agent.schema import load_effective_schema
 from agent.SummarizerAgent import DataQualityAgentReport, SummarizerAgent
 from agent.tool.QueryEngineFactory import get_query_engine
-
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _HTML_FENCE_RE = re.compile(r"```(?:html)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -185,7 +184,7 @@ def _extract_report_from_text(raw_text: str) -> Optional[ReportResponse]:
     return None
 
 
-def extract_structured_output(messages: Sequence[Any], content_type: type) -> Optional[Any]:
+def extract_structured_output(messages: Sequence[Any], content_type: type[BaseModel]) -> Optional[Any]:
     """Return the latest structured message content matching ``content_type``.
 
     Prefers ``StructuredMessage`` instances matching ``content_type``. If none
@@ -439,21 +438,22 @@ class Orchestrator:
                 - success: Whether the workflow completed successfully
         """
         self._last_report_path = None
-        results = {
+        phase_status: Dict[str, str] = {phase: "pending" for phase in self.PHASES}
+        results: Dict[str, Any] = {
             "goal": goal,
             "plan": None,
             "investigation_results": None,
             "profiling_results": None,
             "analysis": None,
             "report": None,
-            "phase_status": {phase: "pending" for phase in self.PHASES},
+            "phase_status": phase_status,
             "success": False,
         }
 
         try:
             self._ensure_live_schema()
             print(f"\n{'='*80}")
-            print(f"🎯 Starting Data Quality Analysis")
+            print("🎯 Starting Data Quality Analysis")
             print(f"{'='*80}")
             print(f"Goal: {goal}\n")
 
@@ -461,14 +461,14 @@ class Orchestrator:
             print("📋 Phase 1: Creating Execution Plan...")
             plan = await self._run_planning_phase(goal)
             results["plan"] = plan
-            results["phase_status"]["planning"] = self._output_status(plan)
+            phase_status["planning"] = self._output_status(plan)
 
             # Phase 2: Investigation & Profiling
             print("\n🔍 Phase 2: Executing Investigation and Profiling...")
             investigation_results, profiling_results = await self._run_investigation_phase(plan)
             results["investigation_results"] = investigation_results
             results["profiling_results"] = profiling_results
-            results["phase_status"]["investigation"] = self._investigation_status(
+            phase_status["investigation"] = self._investigation_status(
                 plan, investigation_results, profiling_results
             )
 
@@ -478,7 +478,7 @@ class Orchestrator:
                 goal, plan, investigation_results, profiling_results
             )
             results["analysis"] = analysis
-            results["phase_status"]["analysis"] = self._output_status(analysis)
+            phase_status["analysis"] = self._output_status(analysis)
 
             # Phase 4: Report Generation
             print("\n📄 Phase 4: Generating Final Report...")
@@ -488,16 +488,16 @@ class Orchestrator:
             results["report"] = report
             if getattr(self, "_last_report_path", None) is not None:
                 results["report_path"] = str(self._last_report_path)
-            results["phase_status"]["reporting"] = self._output_status(report)
+            phase_status["reporting"] = self._output_status(report)
 
-            results["success"] = self._workflow_success(results["phase_status"])
+            results["success"] = self._workflow_success(phase_status)
             if results["success"]:
                 print(f"\n{'='*80}")
                 print("✅ Data Quality Analysis Complete!")
                 print(f"{'='*80}\n")
             else:
                 results["error"] = "Workflow failed in phase(s): " + ", ".join(
-                    self._failed_phases(results["phase_status"])
+                    self._failed_phases(phase_status)
                 )
                 print(f"\n⚠️ {results['error']}")
 
@@ -509,9 +509,9 @@ class Orchestrator:
         except Exception as e:
             print(f"\n❌ Error during analysis: {str(e)}")
             results["error"] = str(e)
-            for phase, status in results["phase_status"].items():
+            for phase, status in phase_status.items():
                 if status != "success":
-                    results["phase_status"][phase] = "failed"
+                    phase_status[phase] = "failed"
             import traceback
             results["traceback"] = traceback.format_exc()
             try:
@@ -564,7 +564,7 @@ class Orchestrator:
     async def _run_investigation_phase(
         self,
         plan: Optional[DataQualityPlan]
-    ) -> tuple[Optional[DataAgentReport], Optional[DataProfilingReport]]:
+    ) -> tuple[Optional[list[DataAgentReport]], Optional[list[DataProfilingReport]]]:
         """
         Phase 2: Execute investigation and profiling tasks concurrently.
         
@@ -645,7 +645,7 @@ class Orchestrator:
                 return None
             
             # Execute all query tasks concurrently
-            all_investigation_results = []
+            all_investigation_results: list[DataAgentReport] = []
             if plan.query_tasks:
                 print(f"  📊 Executing {len(plan.query_tasks)} query tasks concurrently...")
                 query_coroutines = [execute_query_task(task) for task in plan.query_tasks]
@@ -655,11 +655,11 @@ class Orchestrator:
                 for result in query_results:
                     if isinstance(result, Exception):
                         print(f"    ❌ Query task failed with error: {str(result)}")
-                    elif result is not None:
+                    elif isinstance(result, DataAgentReport):
                         all_investigation_results.append(result)
             
             # Execute all profiling tasks concurrently
-            all_profiling_results = []
+            all_profiling_results: list[DataProfilingReport] = []
             if plan.profiling_tasks:
                 print(f"  📈 Executing {len(plan.profiling_tasks)} profiling tasks concurrently...")
                 profiling_coroutines = [execute_profiling_task(task) for task in plan.profiling_tasks]
@@ -669,7 +669,7 @@ class Orchestrator:
                 for result in profiling_results:
                     if isinstance(result, Exception):
                         print(f"    ❌ Profiling task failed with error: {str(result)}")
-                    elif result is not None:
+                    elif isinstance(result, DataProfilingReport):
                         all_profiling_results.append(result)
             
             # Combine all results
@@ -688,8 +688,8 @@ class Orchestrator:
         self,
         goal: str,
         plan: Optional[DataQualityPlan],
-        investigation_results: Optional[DataAgentReport],
-        profiling_results: Optional[DataProfilingReport]
+        investigation_results: Optional[list[DataAgentReport]],
+        profiling_results: Optional[list[DataProfilingReport]]
     ) -> Optional[DataQualityAgentReport]:
         """
         Phase 3: Synthesize findings using SummarizerAgent.
@@ -885,7 +885,7 @@ class Orchestrator:
 
         """
         if investigation_results:
-            task += f"Investigation Results from DataAgent:\n"
+            task += "Investigation Results from DataAgent:\n"
             total_queries = sum(len(report.tasks_executed) for report in investigation_results)
             task += f"- {total_queries} queries executed across {len(investigation_results)} tasks\n"
             
@@ -899,7 +899,7 @@ class Orchestrator:
                     query_num += 1
         
         if profiling_results:
-            task += f"\nProfiling Results from DataProfilingAgent:\n"
+            task += "\nProfiling Results from DataProfilingAgent:\n"
             total_profiles = sum(len(report.tasks_executed) for report in profiling_results)
             task += f"- {total_profiles} profiles generated across {len(profiling_results)} tasks\n"
             
@@ -960,7 +960,7 @@ class Orchestrator:
                     task += f"{i}. {rec}\n"
         
         if investigation_results:
-            task += f"\n\nInvestigation Details:\n"
+            task += "\n\nInvestigation Details:\n"
             total_queries = sum(len(report.tasks_executed) for report in investigation_results)
             task += f"Total queries executed: {total_queries} across {len(investigation_results)} tasks\n"
         
@@ -968,7 +968,7 @@ class Orchestrator:
             total_profiles = sum(len(report.tasks_executed) for report in profiling_results)
             task += f"Total profiles generated: {total_profiles} across {len(profiling_results)} tasks\n"
             
-            task += f"\nProfiling Reports Available:\n"
+            task += "\nProfiling Reports Available:\n"
             for report in profiling_results:
                 for prof in report.tasks_executed:
                     html_path = self._relative_report_path(prof.html_report_path)

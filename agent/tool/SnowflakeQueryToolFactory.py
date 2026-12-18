@@ -60,6 +60,7 @@ class SnowflakeQueryToolFactory:
         sanitized = {k: v for k, v in raw.items() if k != "data_frame"}
 
         data = sanitized.get("data")
+        records: Any
         if isinstance(data, pd.DataFrame):
             records = data.to_dict("records") if not data.empty else []
         elif isinstance(data, (list, tuple)):
@@ -97,8 +98,10 @@ class SnowflakeQueryToolFactory:
                 description=f"Execute SQL queries on the configured {get_backend_label()} database. Returns structured data with success status, results, and metadata.",
                 strict=True,
             )
-        except ImportError:
-            raise ImportError("autogen-core is required. Install with: pip install autogen-core")
+        except ImportError as exc:
+            raise ImportError(
+                "autogen-core is required. Install with: pip install autogen-core"
+            ) from exc
 
     def create_table_info_tool(self):
         """
@@ -108,13 +111,19 @@ class SnowflakeQueryToolFactory:
             FunctionTool: AutoGen tool for getting table information
         """
         try:
+            def get_table_info(table_name: str, schema_name: str, database: str) -> Dict[str, Any]:
+                """Return column names, types, and metadata for the target table."""
+                return self.snowflake_instance.get_table_info(table_name, schema_name, database)
+
             return FunctionTool(
-                self.snowflake_instance.get_table_info,
+                get_table_info,
                 description=f"Get detailed information about a {get_backend_label()} table including column names, data types, and metadata.",
                 strict=True,
             )
-        except ImportError:
-            raise ImportError("autogen-core is required. Install with: pip install autogen-core")
+        except ImportError as exc:
+            raise ImportError(
+                "autogen-core is required. Install with: pip install autogen-core"
+            ) from exc
 
     def create_list_tables_tool(self):
         """
@@ -124,10 +133,16 @@ class SnowflakeQueryToolFactory:
             FunctionTool: AutoGen tool for listing tables
         """
         try:
+            def list_tables(schema_name: str, database: str) -> Dict[str, Any]:
+                """List base tables in the configured schema/database."""
+                return self.snowflake_instance.list_tables(schema_name, database)
+
             return FunctionTool(
-                self.snowflake_instance.list_tables,
+                list_tables,
                 description=f"List all tables in the configured {get_backend_label()} schema/database with metadata including table types.",
                 strict=True,
             )
-        except ImportError:
-            raise ImportError("autogen-core is required. Install with: pip install autogen-core")
+        except ImportError as exc:
+            raise ImportError(
+                "autogen-core is required. Install with: pip install autogen-core"
+            ) from exc

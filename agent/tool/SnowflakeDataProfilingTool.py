@@ -18,20 +18,19 @@ Required environment variables depend on the selected backend. See
 
 """
 
+import logging
 import os
 import re
-import logging
-from typing import Dict, Any, Optional
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Dict, Optional
 from uuid import uuid4
-import json
-import pandas as pd
-from dotenv import load_dotenv
 
 # Configure matplotlib to use non-interactive backend BEFORE ydata-profiling import
 # This prevents "NSWindow should only be instantiated on the main thread" errors on macOS
 import matplotlib
+from dotenv import load_dotenv
+
 matplotlib.use('Agg')  # Use non-GUI backend
 
 from ydata_profiling import ProfileReport

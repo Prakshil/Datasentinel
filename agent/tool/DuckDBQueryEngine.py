@@ -207,6 +207,7 @@ class DuckDBQueryEngine:
                     df = pd.DataFrame()
 
             fmt = (return_format or "dict").lower()
+            data: Any
             if fmt == "dataframe":
                 data = df
             elif fmt == "list":
