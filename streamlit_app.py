@@ -5,6 +5,7 @@ A user-friendly web interface for running data quality analysis workflows.
 Users can input goals and monitor the 4-phase execution in real-time.
 """
 
+import os
 import streamlit as st
 import asyncio
 from datetime import datetime
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 
 from agent.Orchestrator import Orchestrator
+
+DEFAULT_REPORTS_DIR = os.getenv("REPORTS_DIR", "ge_reports")
 
 
 # Page configuration
@@ -370,7 +373,7 @@ async def run_workflow_async(goal: str, logger: WorkflowLogger):
     """Run the workflow asynchronously."""
     orchestrator = StreamlitOrchestrator(
         logger=logger,
-        reports_dir="ge_reports",
+        reports_dir=DEFAULT_REPORTS_DIR,
         max_rounds=20,
         enable_console_output=False  # Disable console output for Streamlit
     )
@@ -427,7 +430,7 @@ def main():
     
     with col2:
         st.markdown("### 📊 Quick Stats")
-        reports_dir = Path("ge_reports")
+        reports_dir = Path(DEFAULT_REPORTS_DIR)
         if reports_dir.exists():
             html_reports = list(reports_dir.glob("*.html"))
             json_reports = list(reports_dir.glob("*.json"))
@@ -448,7 +451,7 @@ def main():
     with col_btn2:
         if st.session_state.results and st.session_state.results.get("report"):
             # Find the latest HTML report
-            reports_dir = Path("ge_reports")
+            reports_dir = Path(DEFAULT_REPORTS_DIR)
             html_reports = sorted(reports_dir.glob("data_quality_report_*.html"), key=lambda x: x.stat().st_mtime, reverse=True)
             if html_reports:
                 report_path = html_reports[0]
@@ -535,7 +538,7 @@ def main():
                 
                 # Show report location
                 if results.get("report"):
-                    reports_dir = Path("ge_reports")
+                    reports_dir = Path(DEFAULT_REPORTS_DIR)
                     html_reports = sorted(reports_dir.glob("data_quality_report_*.html"), key=lambda x: x.stat().st_mtime, reverse=True)
                     if html_reports:
                         st.markdown("---")

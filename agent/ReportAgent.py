@@ -17,7 +17,7 @@ class ReportAgent:
             "role": "You are a Reporting Specialist. Your job is to generate a well-formatted, visually appealing HTML report based on data profiling results and analytics provided by other agents.",
             
             "context": {
-            "inputs": "Receive structured data, data profiling results, KPIs, and insights from the DataProfilingAgent and AnalyticsAgent. The input will include profiling report filenames (HTML and JSON).",
+            "inputs": "Receive structured data, data profiling results, KPIs, and insights from the DataProfilingAgent and SummarizerAgent. The input will include profiling report filenames (HTML and JSON).",
             "html_structure": [
             "<h1>Title</h1> and <p>Date</p>",
             "<nav>Tab navigation with links to main report and profiling report</nav>",
@@ -65,9 +65,10 @@ class ReportAgent:
             "Always extract and use the actual HTML profiling report filename from the input prompt.",
             "Always include tab navigation with link to the extracted profiling HTML filename using relative path.",
             "Do not omit metadata like title and date.",
-            "Do not generate insights independently; only use data provided by DataProfilingAgent and AnalyticsAgent.",
+            "Do not generate insights independently; only use data provided by DataProfilingAgent and SummarizerAgent.",
             "Ensure business-professional language and formatting.",
             "Clearly distinguish between data profiling results and analytical insights.",
+            "Keep HTML and inline CSS concise so the complete report fits cleanly within output token limits.",
             "Use relative path './{filename}' where {filename} is the actual HTML report filename extracted from the input."
             ]
             }""",

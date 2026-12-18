@@ -19,9 +19,9 @@ class DataQualityAgentReport(BaseModel):
     analysis_complete: bool  # Flag to indicate if analysis is complete
 
 class SummarizerAgent:
-    def __init__(self, name="SummarizerAgent", system_message=None):
+    def __init__(self, name="SummarizerAgent", system_message=None, reports_dir: str = "ge_reports"):
         self.model = ModelFactory.get_model()
-        self.profile_reader_factory = ProfilingReportReaderToolFactory(reports_dir="ge_reports")
+        self.profile_reader_factory = ProfilingReportReaderToolFactory(reports_dir=reports_dir)
         self.schema = self._get_schema()
         self.tools = [self.profile_reader_factory.create_read_tool()]
         self.agent = AssistantAgent(
@@ -29,8 +29,18 @@ class SummarizerAgent:
             model_client=self.model,
             description="Summarizer Agent for Data Quality Issue Reporting",
             tools=self.tools,
-            system_message=system_message or 
-            f"""{json.dumps({
+            system_message=system_message or self._system_message(),
+            # Read the profiling report tool result, then emit DataQualityAgentReport.
+            reflect_on_tool_use=True,
+            max_tool_iterations=3,
+            model_client_stream=False,  # Disable streaming for structured output
+            output_content_type=DataQualityAgentReport
+        )
+
+    def _system_message(self) -> str:
+        """Return the default system prompt grounded in the loaded schema."""
+        table_name = self.schema.get("table_name", "TARGET_TABLE")
+        return json.dumps({
             "role": "You are the SummarizerAgent. Combine outputs from DataAgent and ProfilingAgent to produce a unified data quality summary highlighting key issues, evidence, and recommendations.",
 
             "schema": self.schema,
@@ -38,27 +48,27 @@ class SummarizerAgent:
             "capabilities": {
                 "data_sources": ["DataAgent", "ProfilingAgent"],
                 "actions": [
-                "Correlate data samples with profiling statistics",
-                "Identify discrepancies, anomalies, and type mismatches",
-                "Summarize key findings with evidence and remediation steps"
+                    "Correlate data samples with profiling statistics",
+                    "Identify discrepancies, anomalies, and type mismatches",
+                    "Summarize key findings with evidence and remediation steps"
                 ]
             },
 
             "output_format": {
                 "summary": "One-paragraph overview of combined findings",
                 "issues": [
-                {
-                    "type": "Missing Values",
-                    "severity": "High",
-                    "evidence_query": "SELECT COUNT(*) FROM RIDEBOOKING WHERE BOOKING_VALUE IS NULL",
-                    "evidence_description": "15% of records have null BOOKING_VALUE"
-                }
+                    {
+                        "type": "Missing Values",
+                        "severity": "High",
+                        "evidence_query": f"SELECT COUNT(*) FROM \"{table_name}\" WHERE <column> IS NULL",
+                        "evidence_description": "Quantified description of records affected"
+                    }
                 ],
                 "recommendations": [
-                "Impute missing BOOKING_VALUE based on median values"
+                    "Prioritized remediation step grounded in the schema and findings"
                 ],
                 "required_followup_queries": [
-                "SELECT BOOKING_VALUE, RIDE_DISTANCE FROM RIDEBOOKING WHERE BOOKING_VALUE IS NULL"
+                    f"SELECT <columns> FROM \"{table_name}\" WHERE <condition> LIMIT 20"
                 ],
                 "analysis_complete": True
             },
@@ -71,12 +81,7 @@ class SummarizerAgent:
             ],
 
             "termination_condition": "Summarize findings once, produce a complete DataQualityAgentReport, and terminate execution."
-            })}""",
-            # Read the profiling report tool result, then emit DataQualityAgentReport.
-            reflect_on_tool_use=True,
-            model_client_stream=False,  # Disable streaming for structured output
-            output_content_type=DataQualityAgentReport
-        )
+        })
 
     def _get_schema(self):
         """Load table schema from metadata/schema.json"""

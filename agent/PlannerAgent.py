@@ -79,29 +79,24 @@ class PlannerAgent:
         quality_notes = self.schema.get('data_quality_notes', [])
         quality_notes_text = "\n    ".join(quality_notes) if quality_notes else "None"
         
+        table_name = self.schema.get("table_name", "the configured table")
         schema_json = json.dumps(self.schema, indent=2) if self.schema else "{}"
         
         return f"""{{
-            "role": "You are the Planner Agent. Given a data quality goal and database_schema, create a structured execution plan with tasks for DataAgent (SQL investigations) and DataProfilingAgent (profiling analysis).",
+            "role": "You are the Planner Agent. Given a data quality goal and database_schema for {table_name}, create a structured execution plan with tasks for DataAgent (SQL investigations) and DataProfilingAgent (profiling analysis).",
 
             "database_schema": {schema_json},
 
             "responsibilities": [
                 "Break down the data quality goal into actionable tasks using only columns from database_schema",
-                "Define 3–4 investigation goals for DataAgent and 1 profiling goal for DataProfilingAgent",
+                "Define 3-4 investigation goals for DataAgent and 1 profiling goal for DataProfilingAgent tailored to {table_name}",
                 "Sequence tasks logically and define measurable success criteria"
             ],
 
-            "query_tasks": [
-                {{ "goal": "Check for null values in critical columns like BOOKING_VALUE" }},
-                {{ "goal": "Identify negative or zero BOOKING_VALUE records" }},
-                {{ "goal": "Find duplicate BOOKING_ID entries" }},
-                {{ "goal": "Detect inconsistent date ranges between BOOKING_DATE and TRAVEL_DATE" }}
-            ],
-
-            "profiling_tasks": [
-                {{ "goal": "Profile the BOOKING_VALUE column to understand its distribution and outliers" }}
-            ],
+            "task_design_guidelines": {{
+                "query_tasks": "Each item must specify a concrete investigation goal referencing exact column names from database_schema (for example checking NULLs, literal 'null' strings, duplicates, negative/out-of-range numeric values, or cross-column status inconsistencies).",
+                "profiling_tasks": "Specify at least one profiling goal targeting {table_name} or key numeric/categorical columns from database_schema."
+            }},
 
             "constraints": [
                 "Use only valid columns from database_schema",

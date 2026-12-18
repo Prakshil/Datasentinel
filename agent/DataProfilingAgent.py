@@ -58,6 +58,7 @@ class DataProfilingAgent:
             # Reflect on tool results so the final reply is a DataProfilingReport,
             # not a ToolCallSummaryMessage.
             reflect_on_tool_use=True,
+            max_tool_iterations=3,
             output_content_type=DataProfilingReport
         )
     

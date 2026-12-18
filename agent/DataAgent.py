@@ -1,4 +1,3 @@
-from agent.SummarizerAgent import DataQualityIssue
 from agent.tool.SnowflakeQueryToolFactory import SnowflakeQueryToolFactory
 from agent.tool.QueryEngineFactory import get_backend_label, get_sql_dialect_rules
 from autogen_agentchat.agents import AssistantAgent
@@ -51,6 +50,7 @@ class DataAgent:
             # Structured output requires a final model reply after tool calls; otherwise
             # the agent stops at a ToolCallSummaryMessage and no DataAgentReport is produced.
             reflect_on_tool_use=True,
+            max_tool_iterations=5,
             output_content_type=DataAgentReport
         )
     
@@ -58,11 +58,12 @@ class DataAgent:
         # Extract known data quality issues
         quality_notes = self.schema.get('data_quality_notes', [])
         quality_notes_text = "\n    ".join(quality_notes) if quality_notes else "None"
+        table_name = self.schema.get("table_name", "the configured table")
         backend_label = get_backend_label()
         dialect_rules = get_sql_dialect_rules()
 
         base_description = f"""{{
-        "role": "You are the Data Investigation Agent. Given a goal, generate and execute {backend_label} SQL queries on RIDEBOOKING data to identify data quality issues.",
+        "role": "You are the Data Investigation Agent. Given a goal, generate and execute {backend_label} SQL queries on {table_name} data to identify data quality issues.",
 
         "schema": {json.dumps(self.schema)},
 

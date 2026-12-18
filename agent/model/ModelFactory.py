@@ -4,6 +4,20 @@ from autogen_core.models import ModelInfo
 from dotenv import load_dotenv
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
+
 class ModelFactory:
     """Factory to create model client instances."""
 
@@ -49,12 +63,12 @@ class ModelFactory:
         model_info = None
         if not is_openai_model:
             model_info = ModelInfo(
-                vision=False,
-                function_calling=True,
-                json_output=True,
-                family="unknown",
-                structured_output=True,
-                context_window=128000,
+                vision=_env_bool("MODEL_SUPPORTS_VISION", False),
+                function_calling=_env_bool("MODEL_SUPPORTS_FUNCTION_CALLING", True),
+                json_output=_env_bool("MODEL_SUPPORTS_JSON_OUTPUT", True),
+                family=os.environ.get("MODEL_FAMILY", "unknown"),
+                structured_output=_env_bool("MODEL_SUPPORTS_STRUCTURED_OUTPUT", True),
+                context_window=_env_int("MODEL_CONTEXT_WINDOW", 128000),
             )
 
         kwargs = {"model": model, "api_key": api_key}
@@ -62,5 +76,12 @@ class ModelFactory:
             kwargs["base_url"] = base_url
         if model_info is not None:
             kwargs["model_info"] = model_info
+
+        raw_max_tokens = os.environ.get("OPENAI_MAX_TOKENS") or os.environ.get("MODEL_MAX_TOKENS")
+        if raw_max_tokens and raw_max_tokens.strip():
+            kwargs["max_tokens"] = int(raw_max_tokens.strip())
+        elif base_url and "openrouter.ai" in base_url.lower():
+            # Prevent OpenRouter from reserving the model's full 65k output limit against credits.
+            kwargs["max_tokens"] = 4096
 
         return OpenAIChatCompletionClient(**kwargs)

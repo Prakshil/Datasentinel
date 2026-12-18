@@ -12,14 +12,24 @@ The orchestrator uses AutoGen's team framework to coordinate agent interactions.
 """
 
 import asyncio
-from typing import Optional, Dict, Any, Sequence
-from pathlib import Path
 import json
+import re
+from pathlib import Path
+from typing import Any, Dict, Optional, Sequence
 
-from autogen_agentchat.teams import RoundRobinGroupChat, Swarm
-from autogen_agentchat.conditions import MaxMessageTermination, TextMentionTermination
+from autogen_agentchat.conditions import (
+    FunctionalTermination,
+    MaxMessageTermination,
+    TextMentionTermination,
+)
+from autogen_agentchat.messages import (
+    StructuredMessage,
+    TextMessage,
+    ToolCallSummaryMessage,
+)
+from autogen_agentchat.teams import RoundRobinGroupChat
 from autogen_agentchat.ui import Console
-from autogen_agentchat.messages import StructuredMessage
+from pydantic import ValidationError
 
 from agent.PlannerAgent import PlannerAgent, DataQualityPlan
 from agent.DataAgent import DataAgent, DataAgentReport
@@ -28,17 +38,36 @@ from agent.SummarizerAgent import SummarizerAgent, DataQualityAgentReport
 from agent.ReportAgent import ReportAgent, ReportResponse
 
 
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+
+
 def extract_structured_output(messages: Sequence[Any], content_type: type) -> Optional[Any]:
     """Return the latest structured message content matching ``content_type``.
 
-    Tool-using agents may finish with a ``ToolCallSummaryMessage`` or plain text
-    when reflection is disabled, so callers must not assume every final message
-    contains structured output. Missing output is reported as ``None`` instead
-    of being mistaken for a successful phase.
+    Prefers ``StructuredMessage`` instances matching ``content_type``. If none
+    is found (for example when a model without native structured-output support
+    returns raw JSON text), falls back to validating complete JSON payloads from
+    ``TextMessage`` or ``ToolCallSummaryMessage``. Missing or invalid output is
+    reported as ``None``.
     """
     for message in reversed(messages):
         if isinstance(message, StructuredMessage) and isinstance(message.content, content_type):
             return message.content
+
+    for message in reversed(messages):
+        if isinstance(message, (TextMessage, ToolCallSummaryMessage)) and isinstance(message.content, str):
+            raw_text = message.content.strip()
+            if not raw_text:
+                continue
+            fenced = _JSON_FENCE_RE.search(raw_text)
+            candidate = fenced.group(1).strip() if fenced else raw_text
+            if not candidate.startswith("{"):
+                continue
+            try:
+                return content_type.model_validate_json(candidate)
+            except ValidationError:
+                continue
+
     return None
 
 
@@ -87,10 +116,19 @@ class Orchestrator:
         # created per task below because AssistantAgent is not coroutine-safe.
         print("🔧 Initializing agents...")
         self.planner_agent = PlannerAgent().get_agent()
-        self.summarizer_agent = SummarizerAgent().get_agent()
+        self.summarizer_agent = SummarizerAgent(reports_dir=str(self.reports_dir)).get_agent()
         self.report_agent = ReportAgent().get_agent()
 
         print("✅ All agents initialized successfully")
+
+    def _phase_termination(self, expected_type: type, *extra_conditions: Any):
+        """Stop as soon as ``expected_type`` is produced, or at ``max_rounds``."""
+        condition = MaxMessageTermination(max_messages=self.max_rounds) | FunctionalTermination(
+            lambda msgs: extract_structured_output(msgs, expected_type) is not None
+        )
+        for extra in extra_conditions:
+            condition = condition | extra
+        return condition
 
     def _create_data_agent(self):
         """Create a fresh data agent for one investigation task."""
@@ -246,7 +284,7 @@ class Orchestrator:
         try:
             
             # Create a single-agent team for planning
-            termination = MaxMessageTermination(max_messages=self.max_rounds)
+            termination = self._phase_termination(DataQualityPlan)
             team = RoundRobinGroupChat(
                 [self.planner_agent],
                 termination_condition=termination,
@@ -306,7 +344,7 @@ class Orchestrator:
                 # Each concurrent task needs its own agent: AssistantAgent is
                 # not coroutine-safe and cannot be shared across gather() calls.
                 agent = self._create_data_agent()
-                termination = MaxMessageTermination(max_messages=self.max_rounds)
+                termination = self._phase_termination(DataAgentReport)
                 team = RoundRobinGroupChat(
                     [agent],
                     termination_condition=termination,
@@ -337,7 +375,7 @@ class Orchestrator:
                 
                 # Each concurrent task needs its own agent for the same reason.
                 agent = self._create_profiling_agent()
-                termination = MaxMessageTermination(max_messages=self.max_rounds)
+                termination = self._phase_termination(DataProfilingReport)
                 team = RoundRobinGroupChat(
                     [agent],
                     termination_condition=termination,
@@ -421,7 +459,7 @@ class Orchestrator:
             task = self._create_analysis_task(goal, plan, investigation_results, profiling_results)
             
             # Create single-agent team for summarization
-            termination = MaxMessageTermination(max_messages=self.max_rounds)
+            termination = self._phase_termination(DataQualityAgentReport)
             team = RoundRobinGroupChat(
                 [self.summarizer_agent],
                 termination_condition=termination,
@@ -471,10 +509,10 @@ class Orchestrator:
             # Create task with all context
             task = self._create_reporting_task(goal, plan, investigation_results, profiling_results, analysis)
             
-            # Stop on the completion phrase, but never exceed the configured round limit.
-            termination = (
-                MaxMessageTermination(max_messages=self.max_rounds)
-                | TextMentionTermination("REPORT_COMPLETE")
+            # Stop on structured ReportResponse, REPORT_COMPLETE, or configured round limit.
+            termination = self._phase_termination(
+                ReportResponse,
+                TextMentionTermination("REPORT_COMPLETE"),
             )
             team = RoundRobinGroupChat(
                 [self.report_agent],
@@ -550,6 +588,17 @@ class Orchestrator:
         task += "4. Any follow-up queries needed for deeper investigation\n"
         
         return task
+
+    def _relative_report_path(self, raw_path: str) -> str:
+        """Strip configured reports_dir (or legacy ge_reports/) prefix from report paths."""
+        if not raw_path:
+            return raw_path
+        norm = raw_path.replace("\\", "/")
+        dir_norm = str(self.reports_dir).replace("\\", "/").rstrip("/")
+        for prefix in (f"{dir_norm}/", f"{self.reports_dir.name}/", "ge_reports/"):
+            if prefix != "/" and norm.startswith(prefix):
+                return norm[len(prefix):]
+        return Path(raw_path).name if dir_norm in norm else raw_path
     
     def _create_reporting_task(
         self,
@@ -591,13 +640,8 @@ class Orchestrator:
             task += f"\nProfiling Reports Available:\n"
             for report in profiling_results:
                 for prof in report.tasks_executed:
-                    # Remove 'ge_reports/' prefix from paths if present
-                    html_path = prof.html_report_path
-                    json_path = prof.json_report_path
-                    if html_path.startswith('ge_reports/'):
-                        html_path = html_path[11:]  # Remove 'ge_reports/' prefix
-                    if json_path.startswith('ge_reports/'):
-                        json_path = json_path[11:]  # Remove 'ge_reports/' prefix
+                    html_path = self._relative_report_path(prof.html_report_path)
+                    json_path = self._relative_report_path(prof.json_report_path)
                     task += f"- {prof.task_purpose}:\n"
                     task += f"  - HTML: {html_path}\n"
                     task += f"  - JSON: {json_path}\n"
@@ -606,6 +650,17 @@ class Orchestrator:
         task += "\nEnd your response with REPORT_COMPLETE when finished."
         
         return task
+
+    def _relative_report_path(self, raw_path: str) -> str:
+        """Strip configured reports_dir (or legacy ge_reports/) prefix from report paths."""
+        if not raw_path:
+            return raw_path
+        norm = raw_path.replace("\\", "/")
+        dir_norm = str(self.reports_dir).replace("\\", "/").rstrip("/")
+        for prefix in (f"{dir_norm}/", f"{self.reports_dir.name}/", "ge_reports/"):
+            if prefix != "/" and norm.startswith(prefix):
+                return norm[len(prefix):]
+        return Path(raw_path).name if dir_norm in norm else raw_path
     
     def _save_html_report(self, html: str, goal: str) -> Path:
         """Save HTML report to file."""

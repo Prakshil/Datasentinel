@@ -43,12 +43,15 @@ class DuckDBQueryEngine:
 
         configured_path = db_path or os.getenv("DUCKDB_PATH")
         self._memory = configured_path == ":memory:"
+        self._memory_connection = None
         if configured_path:
             self.db_path = Path(configured_path).expanduser()
         else:
             self.db_path = Path("data") / "datasentinel.duckdb"
         if not self._memory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self._memory_connection = duckdb.connect(":memory:")
 
         log_level = os.environ.get("LOG_LEVEL", "ERROR").upper()
         numeric_level = getattr(logging, log_level, logging.ERROR)
@@ -69,7 +72,13 @@ class DuckDBQueryEngine:
 
     @contextmanager
     def _get_connection(self):
-        """Yield a connection and always close it."""
+        """Yield a connection and close file-backed connections afterward."""
+        if self._memory:
+            if self._memory_connection is None:
+                self._memory_connection = duckdb.connect(":memory:")
+            yield self._memory_connection
+            return
+
         connection = None
         try:
             connection = self._connect()
@@ -77,6 +86,12 @@ class DuckDBQueryEngine:
         finally:
             if connection is not None:
                 connection.close()
+
+    def close(self) -> None:
+        """Close the persistent in-memory DuckDB connection if open."""
+        if self._memory_connection is not None:
+            self._memory_connection.close()
+            self._memory_connection = None
 
     # ------------------------------------------------------------------
     # Sample data

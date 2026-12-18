@@ -9,7 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from autogen_agentchat.conditions import MaxMessageTermination, TextMentionTermination
+from autogen_agentchat.conditions import (
+    FunctionalTermination,
+    MaxMessageTermination,
+    TextMentionTermination,
+)
 from autogen_agentchat.messages import (
     StructuredMessage,
     TextMessage,
@@ -281,6 +285,17 @@ def test_extract_structured_output_ignores_non_structured_messages():
 # C4: termination comes from max_rounds; reporting uses REPORT_COMPLETE
 # ---------------------------------------------------------------------------
 
+def _leaf_conditions(condition):
+    """Flatten composite OrTerminationCondition trees into leaf conditions."""
+    children = getattr(condition, "_conditions", None)
+    if not children:
+        return [condition]
+    leaves = []
+    for child in children:
+        leaves.extend(_leaf_conditions(child))
+    return leaves
+
+
 @pytest.mark.asyncio
 async def test_all_phases_use_configured_max_rounds(mocker, tmp_path):
     orchestrator = _bare_orchestrator(max_rounds=11, reports_dir=Path(tmp_path))
@@ -300,19 +315,31 @@ async def test_all_phases_use_configured_max_rounds(mocker, tmp_path):
 
     assert len(captured) == 5
     for entry in captured:
-        condition = entry["termination"]
+        branches = _leaf_conditions(entry["termination"])
+        assert any(
+            isinstance(branch, MaxMessageTermination) and branch._max_messages == 11
+            for branch in branches
+        ), entry["label"]
+        assert any(
+            isinstance(branch, FunctionalTermination) for branch in branches
+        ), entry["label"]
         if entry["label"] == "ReportResponse":
-            branches = condition._conditions
-            assert len(branches) == 2
-            assert any(
-                isinstance(branch, MaxMessageTermination)
-                and branch._max_messages == 11
-                for branch in branches
-            )
             assert any(isinstance(branch, TextMentionTermination) for branch in branches)
-        else:
-            assert isinstance(condition, MaxMessageTermination), entry["label"]
-            assert condition._max_messages == 11
+
+
+@pytest.mark.asyncio
+async def test_phase_terminates_immediately_when_structured_output_arrives(mocker, tmp_path):
+    orchestrator = _bare_orchestrator(max_rounds=20, reports_dir=Path(tmp_path))
+    captured = []
+    _patch_team(mocker, _ALL_CONTENTS, captured)
+
+    await orchestrator._run_planning_phase("goal")
+
+    condition = captured[0]["termination"]
+    stop = await condition(
+        [StructuredMessage(source="PlannerAgent", content=_plan())]
+    )
+    assert stop is not None
 
 
 @pytest.mark.asyncio
