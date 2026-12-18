@@ -14,8 +14,11 @@ The orchestrator uses AutoGen's team framework to coordinate agent interactions.
 import asyncio
 import json
 import re
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
+from uuid import uuid4
 
 from autogen_agentchat.agents import AssistantAgent
 from autogen_agentchat.conditions import (
@@ -37,8 +40,11 @@ from agent.DataAgent import DataAgent, DataAgentReport
 from agent.DataProfilingAgent import DataProfilingAgent, DataProfilingReport
 from agent.html_sanitizer import sanitize_report_html
 from agent.model.ModelFactory import ModelFactory
+from agent.observability import prune_old_runs, reset_run_context, set_run_context
 from agent.PlannerAgent import DataQualityPlan, PlannerAgent
+from agent.prompts import PROMPT_VERSION
 from agent.ReportAgent import ReportAgent, ReportResponse
+from agent.resilience import retry_async
 from agent.schema import load_effective_schema
 from agent.SummarizerAgent import DataQualityAgentReport, SummarizerAgent
 from agent.tool.QueryEngineFactory import get_query_engine
@@ -415,31 +421,82 @@ class Orchestrator:
             if phase_status.get(phase) != "success"
         ]
 
-    async def run_analysis(self, goal: str) -> Dict[str, Any]:
+    async def _run_team_with_resilience(
+        self,
+        team: Any,
+        task: str,
+        *,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> Any:
+        """Execute an AutoGen team turn with configured retry/jitter and timeout."""
+        settings = getattr(self, "settings", None)
+        max_retries = getattr(settings, "llm_max_retries", 2)
+        timeout_seconds = getattr(settings, "llm_call_timeout_seconds", 120.0)
+
+        async def _invoke() -> Any:
+            if self.enable_console_output:
+                return await Console(team.run_stream(task=task))
+            return await team.run(task=task)
+
+        return await retry_async(
+            _invoke,
+            max_retries=max_retries,
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+
+    @staticmethod
+    def _emit_progress(
+        progress_callback: Optional[Callable[[dict[str, Any]], None]],
+        *,
+        run_id: str,
+        phase: str,
+        status: str,
+        message: str,
+        details: Optional[dict[str, Any]] = None,
+    ) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(
+                {
+                    "run_id": run_id,
+                    "phase": phase,
+                    "status": status,
+                    "message": message,
+                    "details": details or {},
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+        except Exception:
+            pass
+
+    async def run_analysis(
+        self,
+        goal: str,
+        progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> Dict[str, Any]:
         """
-        Run complete data quality analysis workflow.
-        
-        This method orchestrates the entire workflow:
-        1. PlannerAgent creates a plan
-        2. DataAgent + DataProfilingAgent execute the plan
-        3. SummarizerAgent analyzes results
-        4. ReportAgent generates final report
-        
-        Args:
-            goal: Data quality goal/question to analyze
-            
-        Returns:
-            Dictionary containing:
-                - plan: The execution plan from PlannerAgent
-                - investigation_results: Results from DataAgent
-                - profiling_results: Results from DataProfilingAgent
-                - analysis: Summary and findings from SummarizerAgent
-                - report: Final HTML report from ReportAgent
-                - success: Whether the workflow completed successfully
+        Run complete data quality analysis workflow with run_id tracking,
+        per-phase timings, transient retries, progress callbacks, and cancellation.
         """
+        run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}"
+        run_dir = self.reports_dir / "runs" / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self._active_run_id = run_id
+        self._active_run_dir = run_dir
+        self._active_cancel_event = cancel_event
         self._last_report_path = None
+
+        started_at = datetime.now(timezone.utc).isoformat()
         phase_status: Dict[str, str] = {phase: "pending" for phase in self.PHASES}
+        phase_timings: Dict[str, float] = {}
         results: Dict[str, Any] = {
+            "run_id": run_id,
+            "run_dir": str(run_dir),
+            "prompt_version": PROMPT_VERSION,
+            "started_at": started_at,
             "goal": goal,
             "plan": None,
             "investigation_results": None,
@@ -447,50 +504,182 @@ class Orchestrator:
             "analysis": None,
             "report": None,
             "phase_status": phase_status,
+            "phase_timings": phase_timings,
+            "cancelled": False,
             "success": False,
         }
 
+        def _mark_cancelled() -> Dict[str, Any]:
+            results["cancelled"] = True
+            results["success"] = False
+            results["error"] = "Workflow cancelled by user"
+            for ph in self.PHASES:
+                if phase_status[ph] == "pending":
+                    phase_status[ph] = "cancelled"
+                    self._emit_progress(
+                        progress_callback,
+                        run_id=run_id,
+                        phase=ph,
+                        status="cancelled",
+                        message=f"Phase {ph} cancelled",
+                    )
+            results["finished_at"] = datetime.now(timezone.utc).isoformat()
+            self._save_results(results)
+            return results
+
+        ctx_tokens = set_run_context(run_id=run_id, phase="init")
         try:
             self._ensure_live_schema()
             print(f"\n{'='*80}")
             print("🎯 Starting Data Quality Analysis")
             print(f"{'='*80}")
-            print(f"Goal: {goal}\n")
+            print(f"Goal: {goal} (run_id={run_id})\n")
+
+            if cancel_event is not None and cancel_event.is_set():
+                return _mark_cancelled()
 
             # Phase 1: Planning
             print("📋 Phase 1: Creating Execution Plan...")
-            plan = await self._run_planning_phase(goal)
+            p1_tokens = set_run_context(run_id=run_id, phase="planning")
+            self._emit_progress(
+                progress_callback,
+                run_id=run_id,
+                phase="planning",
+                status="running",
+                message="Creating execution plan",
+            )
+            t0 = time.perf_counter()
+            try:
+                plan = await self._run_planning_phase(goal)
+            finally:
+                phase_timings["planning"] = round((time.perf_counter() - t0) * 1000, 2)
+                reset_run_context(p1_tokens)
             results["plan"] = plan
             phase_status["planning"] = self._output_status(plan)
+            self._emit_progress(
+                progress_callback,
+                run_id=run_id,
+                phase="planning",
+                status="complete" if plan else "error",
+                message=(
+                    f"Created {len(plan.query_tasks)} query and {len(plan.profiling_tasks)} profiling tasks"
+                    if plan
+                    else "Planning failed"
+                ),
+                details={
+                    "query_tasks": len(plan.query_tasks) if plan else 0,
+                    "profiling_tasks": len(plan.profiling_tasks) if plan else 0,
+                },
+            )
+
+            if cancel_event is not None and cancel_event.is_set():
+                return _mark_cancelled()
 
             # Phase 2: Investigation & Profiling
             print("\n🔍 Phase 2: Executing Investigation and Profiling...")
-            investigation_results, profiling_results = await self._run_investigation_phase(plan)
+            p2_tokens = set_run_context(run_id=run_id, phase="investigation")
+            self._emit_progress(
+                progress_callback,
+                run_id=run_id,
+                phase="investigation",
+                status="running",
+                message="Running queries and profiling data",
+            )
+            t0 = time.perf_counter()
+            try:
+                investigation_results, profiling_results = await self._run_investigation_phase(plan)
+            finally:
+                phase_timings["investigation"] = round((time.perf_counter() - t0) * 1000, 2)
+                reset_run_context(p2_tokens)
             results["investigation_results"] = investigation_results
             results["profiling_results"] = profiling_results
             phase_status["investigation"] = self._investigation_status(
                 plan, investigation_results, profiling_results
             )
+            self._emit_progress(
+                progress_callback,
+                run_id=run_id,
+                phase="investigation",
+                status="complete" if phase_status["investigation"] == "success" else "error",
+                message=f"Investigation {phase_status['investigation']}",
+                details={
+                    "investigation_tasks": len(investigation_results) if investigation_results else 0,
+                    "profiling_tasks": len(profiling_results) if profiling_results else 0,
+                },
+            )
+
+            if cancel_event is not None and cancel_event.is_set():
+                return _mark_cancelled()
 
             # Phase 3: Analysis & Summarization
             print("\n📊 Phase 3: Analyzing and Summarizing Findings...")
-            analysis = await self._run_analysis_phase(
-                goal, plan, investigation_results, profiling_results
+            p3_tokens = set_run_context(run_id=run_id, phase="analysis")
+            self._emit_progress(
+                progress_callback,
+                run_id=run_id,
+                phase="analysis",
+                status="running",
+                message="Analyzing findings and identifying issues",
             )
+            t0 = time.perf_counter()
+            try:
+                analysis = await self._run_analysis_phase(
+                    goal, plan, investigation_results, profiling_results
+                )
+            finally:
+                phase_timings["analysis"] = round((time.perf_counter() - t0) * 1000, 2)
+                reset_run_context(p3_tokens)
             results["analysis"] = analysis
             phase_status["analysis"] = self._output_status(analysis)
+            self._emit_progress(
+                progress_callback,
+                run_id=run_id,
+                phase="analysis",
+                status="complete" if analysis else "error",
+                message=(
+                    f"Identified {len(analysis.issues)} issues" if analysis else "Analysis failed"
+                ),
+                details={
+                    "issues_found": len(analysis.issues) if analysis else 0,
+                    "recommendations": len(analysis.recommendations) if analysis else 0,
+                },
+            )
+
+            if cancel_event is not None and cancel_event.is_set():
+                return _mark_cancelled()
 
             # Phase 4: Report Generation
             print("\n📄 Phase 4: Generating Final Report...")
-            report = await self._run_reporting_phase(
-                goal, plan, investigation_results, profiling_results, analysis
+            p4_tokens = set_run_context(run_id=run_id, phase="reporting")
+            self._emit_progress(
+                progress_callback,
+                run_id=run_id,
+                phase="reporting",
+                status="running",
+                message="Generating final HTML report",
             )
+            t0 = time.perf_counter()
+            try:
+                report = await self._run_reporting_phase(
+                    goal, plan, investigation_results, profiling_results, analysis
+                )
+            finally:
+                phase_timings["reporting"] = round((time.perf_counter() - t0) * 1000, 2)
+                reset_run_context(p4_tokens)
             results["report"] = report
             if getattr(self, "_last_report_path", None) is not None:
                 results["report_path"] = str(self._last_report_path)
             phase_status["reporting"] = self._output_status(report)
+            self._emit_progress(
+                progress_callback,
+                run_id=run_id,
+                phase="reporting",
+                status="complete" if report else "error",
+                message="Report generated" if report else "Reporting failed",
+            )
 
             results["success"] = self._workflow_success(phase_status)
+            results["finished_at"] = datetime.now(timezone.utc).isoformat()
             if results["success"]:
                 print(f"\n{'='*80}")
                 print("✅ Data Quality Analysis Complete!")
@@ -503,12 +692,18 @@ class Orchestrator:
 
             # Save successful and failed runs alike so the outcome is auditable.
             self._save_results(results)
+            retention = getattr(getattr(self, "settings", None), "artifact_retention_count", 0)
+            if retention > 0:
+                prune_old_runs(self.reports_dir, retain_last=retention)
 
             return results
 
+        except asyncio.CancelledError:
+            return _mark_cancelled()
         except Exception as e:
             print(f"\n❌ Error during analysis: {str(e)}")
             results["error"] = str(e)
+            results["finished_at"] = datetime.now(timezone.utc).isoformat()
             for phase, status in phase_status.items():
                 if status != "success":
                     phase_status[phase] = "failed"
@@ -519,6 +714,8 @@ class Orchestrator:
             except Exception:
                 pass
             return results
+        finally:
+            reset_run_context(ctx_tokens)
     
     async def _run_planning_phase(self, goal: str) -> Optional[DataQualityPlan]:
         """
@@ -540,13 +737,13 @@ class Orchestrator:
                 custom_message_types=[StructuredMessage[DataQualityPlan]]
             )
 
-            # Run planning
+            # Run planning with retry/timeout resilience
             task = f"Create a comprehensive execution plan for this data quality goal: {goal}"
-
-            if self.enable_console_output:
-                result = await Console(team.run_stream(task=task))
-            else:
-                result = await team.run(task=task)
+            result = await self._run_team_with_resilience(
+                team,
+                task,
+                cancel_event=getattr(self, "_active_cancel_event", None),
+            )
 
             plan = extract_structured_output(result.messages, DataQualityPlan)
             if plan:
@@ -600,10 +797,11 @@ class Orchestrator:
                     custom_message_types=[StructuredMessage[DataAgentReport]]
                 )
 
-                if self.enable_console_output:
-                    result = await Console(team.run_stream(task=query_task_str))
-                else:
-                    result = await team.run(task=query_task_str)
+                result = await self._run_team_with_resilience(
+                    team,
+                    query_task_str,
+                    cancel_event=getattr(self, "_active_cancel_event", None),
+                )
 
                 report = extract_structured_output(result.messages, DataAgentReport)
                 if report:
@@ -631,10 +829,11 @@ class Orchestrator:
                     custom_message_types=[StructuredMessage[DataProfilingReport]]
                 )
 
-                if self.enable_console_output:
-                    result = await Console(team.run_stream(task=profiling_task_str))
-                else:
-                    result = await team.run(task=profiling_task_str)
+                result = await self._run_team_with_resilience(
+                    team,
+                    profiling_task_str,
+                    cancel_event=getattr(self, "_active_cancel_event", None),
+                )
 
                 report = extract_structured_output(result.messages, DataProfilingReport)
                 if report:
@@ -716,10 +915,11 @@ class Orchestrator:
             )
 
             # Run analysis
-            if self.enable_console_output:
-                result = await Console(team.run_stream(task=task))
-            else:
-                result = await team.run(task=task)
+            result = await self._run_team_with_resilience(
+                team,
+                task,
+                cancel_event=getattr(self, "_active_cancel_event", None),
+            )
 
             analysis = extract_structured_output(result.messages, DataQualityAgentReport)
             if analysis:
@@ -843,10 +1043,11 @@ class Orchestrator:
 
             response: Optional[ReportResponse] = None
             try:
-                if self.enable_console_output:
-                    result = await Console(team.run_stream(task=task))
-                else:
-                    result = await team.run(task=task)
+                result = await self._run_team_with_resilience(
+                    team,
+                    task,
+                    cancel_event=getattr(self, "_active_cancel_event", None),
+                )
                 response = extract_structured_output(result.messages, ReportResponse)
             except Exception as report_exc:
                 if not self._is_recoverable_report_error(report_exc):
@@ -996,19 +1197,31 @@ class Orchestrator:
         with open(report_path, 'w', encoding='utf-8') as f:
             f.write(sanitized_html)
 
+        run_dir = getattr(self, "_active_run_dir", None)
+        if run_dir is not None:
+            Path(run_dir).mkdir(parents=True, exist_ok=True)
+            with open(Path(run_dir) / "data_quality_report.html", 'w', encoding='utf-8') as f:
+                f.write(sanitized_html)
+
         return report_path
     
     def _save_results(self, results: Dict[str, Any]) -> None:
-        """Save complete workflow results to JSON file."""
-        from datetime import datetime
+        """Save complete workflow results to JSON file (both reports_dir and per-run dir)."""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         
         # Convert Pydantic models to dicts for JSON serialization
-        json_results = {
+        json_results: Dict[str, Any] = {
+            "run_id": results.get("run_id"),
+            "run_dir": results.get("run_dir"),
+            "prompt_version": results.get("prompt_version", PROMPT_VERSION),
+            "started_at": results.get("started_at"),
+            "finished_at": results.get("finished_at"),
             "goal": results["goal"],
             "timestamp": timestamp,
             "success": results["success"],
+            "cancelled": results.get("cancelled", False),
             "phase_status": results.get("phase_status", {}),
+            "phase_timings": results.get("phase_timings", {}),
         }
         
         if results.get("plan"):
@@ -1046,5 +1259,11 @@ class Orchestrator:
         results_path = self.reports_dir / f"workflow_results_{timestamp}.json"
         with open(results_path, 'w', encoding='utf-8') as f:
             json.dump(json_results, f, indent=2, ensure_ascii=False)
+
+        run_dir = getattr(self, "_active_run_dir", None) or results.get("run_dir")
+        if run_dir:
+            Path(run_dir).mkdir(parents=True, exist_ok=True)
+            with open(Path(run_dir) / "workflow_results.json", 'w', encoding='utf-8') as f:
+                json.dump(json_results, f, indent=2, ensure_ascii=False)
         
         print(f"📁 Workflow results saved to: {results_path}")

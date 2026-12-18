@@ -73,8 +73,12 @@ class Settings(BaseModel):
     model_context_window: int = Field(default=128_000, gt=0)
     model_family: str = "unknown"
 
-    # Logging
+    # Logging & Resilience
     log_level: str = "ERROR"
+    log_format: str = "text"
+    llm_call_timeout_seconds: float = Field(default=120.0, gt=0)
+    llm_max_retries: int = Field(default=2, ge=0)
+    artifact_retention_count: int = Field(default=0, ge=0)
 
     @field_validator("db_backend")
     @classmethod
@@ -135,6 +139,12 @@ class Settings(BaseModel):
             "model_context_window": _env_int("MODEL_CONTEXT_WINDOW", 128_000),
             "model_family": _env_optional_str("MODEL_FAMILY") or "unknown",
             "log_level": (_env_optional_str("LOG_LEVEL") or "ERROR").upper(),
+            "log_format": (_env_optional_str("LOG_FORMAT") or "text").lower(),
+            "llm_call_timeout_seconds": float(
+                os.environ.get("LLM_CALL_TIMEOUT_SECONDS", "120.0")
+            ),
+            "llm_max_retries": _env_int("LLM_MAX_RETRIES", 2),
+            "artifact_retention_count": _env_int("ARTIFACT_RETENTION_COUNT", 0),
         }
 
         for key, val in overrides.items():

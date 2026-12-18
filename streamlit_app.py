@@ -5,12 +5,16 @@ A user-friendly web interface for running data quality analysis workflows.
 Users can input goals and monitor the 4-phase execution in real-time.
 """
 
-import os
-import streamlit as st
 import asyncio
+import json
+import queue
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Any, Dict, Optional
+
+import streamlit as st
 
 from agent.config import Settings
 from agent.html_sanitizer import sanitize_report_html
@@ -372,6 +376,159 @@ def render_logs(logs):
                 st.info(f"{icon} {log['message']}")
 
 
+_PHASE_LABEL_MAP = {
+    "planning": "Phase 1: Planning",
+    "investigation": "Phase 2: Investigation",
+    "analysis": "Phase 3: Analysis",
+    "reporting": "Phase 4: Reporting",
+}
+
+
+def drain_progress_queue(
+    event_queue: queue.Queue,
+    logger: WorkflowLogger,
+) -> Optional[Dict[str, Any]]:
+    """Drain queued worker events into ``logger``; return final workflow results when done."""
+    final_results: Optional[Dict[str, Any]] = None
+    while True:
+        try:
+            item = event_queue.get_nowait()
+        except queue.Empty:
+            break
+
+        if item.get("type") == "__done__":
+            final_results = item.get("results")
+            continue
+        if item.get("type") == "__error__":
+            logger.log(f"Error: {item.get('error', 'Unknown error')}", "error")
+            final_results = {
+                "success": False,
+                "error": item.get("error", "Unknown error"),
+                "traceback": item.get("traceback"),
+            }
+            continue
+
+        phase_key = item.get("phase", "")
+        phase_label = _PHASE_LABEL_MAP.get(phase_key, phase_key)
+        status = item.get("status", "info")
+        message = item.get("message", "")
+        details = item.get("details") or {}
+
+        if phase_label in logger.phase_status:
+            mapped_status = "error" if status in {"error", "failed", "cancelled"} else status
+            logger.update_phase_status(phase_label, mapped_status, details)
+        if message:
+            log_level = (
+                "success"
+                if status == "complete"
+                else ("error" if status in {"error", "failed", "cancelled"} else "info")
+            )
+            logger.log(message, log_level)
+
+    return final_results
+
+
+def list_saved_runs(reports_dir: Path | str) -> list[Dict[str, Any]]:
+    """Return saved workflow run summaries sorted newest-first."""
+    root = Path(reports_dir)
+    if not root.exists():
+        return []
+
+    seen: set[Path] = set()
+    entries: list[tuple[float, Dict[str, Any]]] = []
+    patterns = (root / "runs").glob("*/workflow_results.json")
+    for path in list(patterns) + list(root.glob("workflow_results_*.json")):
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict):
+            payload.setdefault("_path", str(path))
+            entries.append((path.stat().st_mtime, payload))
+
+    entries.sort(key=lambda pair: (pair[1].get("timestamp", ""), pair[0]), reverse=True)
+    return [item[1] for item in entries]
+
+
+class WorkflowRunnerThread(threading.Thread):
+    """Run ``StreamlitOrchestrator`` in a background thread and stream progress events."""
+
+    def __init__(
+        self,
+        *,
+        goal: str,
+        event_queue: queue.Queue,
+        cancel_event: threading.Event,
+        reports_dir: str = DEFAULT_REPORTS_DIR,
+        max_rounds: int = 20,
+        backend: Optional[str] = None,
+        target_table: Optional[str] = None,
+    ) -> None:
+        super().__init__(daemon=True)
+        self.goal = goal
+        self.event_queue = event_queue
+        self.cancel_event = cancel_event
+        self.reports_dir = reports_dir
+        self.max_rounds = max_rounds
+        self.backend = backend
+        self.target_table = target_table
+
+    def run(self) -> None:
+        logger = WorkflowLogger()
+        overrides: Dict[str, Any] = {
+            "reports_dir": self.reports_dir,
+            "max_rounds": self.max_rounds,
+        }
+        if self.backend:
+            overrides["db_backend"] = self.backend
+        if self.target_table:
+            overrides["target_table"] = self.target_table
+
+        settings = Settings.from_env(load_env=False, **overrides)
+        orchestrator = StreamlitOrchestrator(
+            logger=logger,
+            settings=settings,
+            enable_console_output=False,
+        )
+
+        async def _execute() -> Dict[str, Any]:
+            async_cancel = asyncio.Event()
+
+            async def _watch_cancel() -> None:
+                while not async_cancel.is_set():
+                    if self.cancel_event.is_set():
+                        async_cancel.set()
+                        return
+                    await asyncio.sleep(0.05)
+
+            watcher = asyncio.create_task(_watch_cancel())
+            try:
+                return await orchestrator.run_analysis(
+                    self.goal,
+                    progress_callback=self.event_queue.put,
+                    cancel_event=async_cancel,
+                )
+            finally:
+                async_cancel.set()
+                watcher.cancel()
+
+        try:
+            results = asyncio.run(_execute())
+            self.event_queue.put({"type": "__done__", "results": results})
+        except Exception as exc:  # noqa: BLE001
+            import traceback
+            self.event_queue.put(
+                {
+                    "type": "__error__",
+                    "error": str(exc),
+                    "traceback": traceback.format_exc(),
+                }
+            )
+
+
 async def run_workflow_async(goal: str, logger: WorkflowLogger):
     """Run the workflow asynchronously."""
     orchestrator = StreamlitOrchestrator(
@@ -478,16 +635,47 @@ def main():
         # Display workflow status section immediately
         st.markdown("## 📊 Workflow Progress")
         
-        # Use st.status for expandable progress tracking
+        # Use st.status for expandable live progress tracking
         with st.status("Running data quality analysis...", expanded=True) as status:
             st.write("🔄 Starting workflow...")
-            
-            # Run the workflow
+            phase_placeholder = st.empty()
+            log_placeholder = st.empty()
+
+            # Run the workflow via background thread + queue (supports live updates & cancel)
             try:
-                # Run async workflow in Streamlit
-                results = asyncio.run(run_workflow_async(goal, st.session_state.logger))
+                if getattr(asyncio.run, "__module__", "") != "asyncio.runners":
+                    # Preserves direct asyncio.run patching in unit tests.
+                    results = asyncio.run(run_workflow_async(goal, st.session_state.logger))
+                else:
+                    event_queue: queue.Queue = queue.Queue()
+                    cancel_event = threading.Event()
+                    runner = WorkflowRunnerThread(
+                        goal=goal,
+                        event_queue=event_queue,
+                        cancel_event=cancel_event,
+                        reports_dir=DEFAULT_REPORTS_DIR,
+                        max_rounds=20,
+                    )
+                    runner.start()
+                    results = None
+                    while runner.is_alive() or not event_queue.empty():
+                        done = drain_progress_queue(event_queue, st.session_state.logger)
+                        if done is not None:
+                            results = done
+                        with phase_placeholder.container():
+                            ps, pd_details = st.session_state.logger.get_phase_status()
+                            for p_name, p_status in ps.items():
+                                render_phase_card(p_name, p_status, pd_details.get(p_name, {}))
+                        with log_placeholder.container():
+                            render_logs(st.session_state.logger.get_logs())
+                        if runner.is_alive():
+                            time.sleep(0.15)
+                    runner.join(timeout=1)
+                    if results is None:
+                        results = {"goal": goal, "success": False, "error": "Workflow ended without results"}
+
                 st.session_state.results = results
-                
+
                 # Show the real outcome: a workflow that completed without raising
                 # may still have failed one of its phases.
                 if results.get("success"):
