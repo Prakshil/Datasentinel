@@ -133,6 +133,9 @@ All legacy broken demo scripts under `tests/agent/` and `tests/tool/` have been 
 5. `tests/test_packaging_hygiene.py` — Packaging metadata (`setup.py`), dependency hygiene (`requirements.txt`), `.gitignore`, and `audit.md` consistency.
 6. `tests/agent/test_agents_and_config.py` — DuckDB `:memory:` lifecycle, schema alignment, `reports_dir`, schema-driven prompts, `ModelFactory`, JSON fallback, and `run_streamlit.sh`.
 7. `tests/tool/test_security_and_safety.py` — Path containment, SQL identifier validation, tool output sanitization, profiling row caps, and `.env.template` hygiene.
+8. `tests/test_cli_and_ci.py` & `tests/test_snowflake_mock_paths.py` — CLI flags, exit codes, ruff/mypy/CI YAML checks, secret-scan guard, and mocked Snowflake adapter paths.
+9. `tests/test_observability_and_resilience.py`, `tests/test_orchestrator_events_and_cancel.py`, & `tests/test_streamlit_async_ui.py` — JSON logging, contextvars isolation, jittered retries, progress callbacks, cancellation, per-run bundles, artifact pruning, and async Streamlit UI runner.
+10. `tests/test_multi_table_checks.py`, `tests/test_history_and_trends.py`, `tests/test_alerts_and_scheduler.py`, & `tests/test_remediation.py` — Multi-table introspection, DuckDB quality score/trends, webhook/SMTP alerting, scheduled loop CLI flags, and human-approved remediation guardrails.
 
 ---
 
@@ -141,7 +144,7 @@ All legacy broken demo scripts under `tests/agent/` and `tests/tool/` have been 
 | ID | File / Claim | Reality | Status |
 | --- | --- | --- | --- |
 | **D1** | `run_streamlit.sh:30` installs `streamlit==1.39.0` | `run_streamlit.sh:30` now runs `pip install -r requirements.txt` (`streamlit==1.54.0`) | **Fixed** |
-| **D2** | `README.md:296` claims real-time phase cards | `streamlit_app.py:484` blocks on `asyncio.run(...)` before rendering phase cards | **Open** |
+| **D2** | `README.md:296` claims real-time phase cards | `streamlit_app.py` now streams live progress events via `WorkflowRunnerThread` + queue draining (with sync fallback for patched tests) | **Fixed** |
 | **D3** | `README.md` describes Snowflake-only and "4-agent pipeline" | Updated for DuckDB default (+ PostgreSQL/Snowflake) and 5 agents across 4 phases | **Fixed** |
 | **D4** | `README.md:400–411` advertises `pytest tests/agent/` and `pytest tests/tool/` | `tests/agent/test_agents_and_config.py` and `tests/tool/test_security_and_safety.py` now execute under `pytest` | **Fixed** |
 | **D5** | `requirements.txt:11` pins unused `snowflake-sqlalchemy==1.7.7` | Removed unused `snowflake-sqlalchemy==1.7.7` from `requirements.txt` | **Fixed** |
@@ -167,4 +170,7 @@ All legacy broken demo scripts under `tests/agent/` and `tests/tool/` have been 
 3. **Completed — Packaging, Test Suite & Hygiene Cleanup (D1, D3–D6):** Legacy demo scripts removed; `setup.py`, `requirements.txt`, `.gitignore`, `run_streamlit.sh`, `README.md`, and `audit.md` synced and verified via `tests/test_packaging_hygiene.py`.
 4. **Completed — E2E Workflow & Concurrency Hardening:** Full 4-phase `Orchestrator`/`WorkflowRunner` E2E flow, Phase 4 report recovery, and DuckDB/PostgreSQL/Snowflake concurrency & error-handling guards verified via `tests/test_e2e_workflow.py`, `tests/test_duckdb_backend.py`, and `tests/test_postgres_backend.py`.
 5. **Completed — Phase 2 Architecture, Config & Schema Introspection:** Centralized `Settings` (`agent/config.py`), live `INFORMATION_SCHEMA` introspection with static annotation merge (`agent/schema.py`), dependency injection across `Orchestrator`/agents/tool factories, versioned `agent/prompts/` templates, and HTML report XSS sanitization (`agent/html_sanitizer.py`), verified via `tests/test_phase2_architecture.py`.
+6. **Completed — Phase 3 Tooling, CI & CLI Gates:** Added `pyproject.toml` (`ruff`, `mypy`, `pytest`), `requirements-dev.txt`, `requirements.lock`, `.github/workflows/ci.yml`, `WorkflowRunner.py` CLI flags (`--backend`, `--target-table`, `--quiet`, `--json-output`), and mocked Snowflake tests.
+7. **Completed — Phase 4 Observability, Resilience, Run Bundles & Async UI:** Added `agent/observability.py` (JSON logging, `contextvars`, `prune_old_runs`), `agent/resilience.py` (timeouts, jittered retries, cooperative cancellation), per-run `<reports_dir>/runs/<run_id>/` bundles, background `WorkflowRunnerThread` + queue UI, and hardened non-root `Dockerfile`.
+8. **Completed — Phase 5 Multi-Table, Quality History, Alerts, Scheduler & Guarded Remediation:** Added multi-table `load_effective_schema` + relational prompts, DuckDB `QualityHistoryStore` (`agent/history.py`) + UI trends, Slack/webhook + SMTP `AlertDispatcher` (`agent/alerts.py`), `ScheduledMonitor` (`agent/scheduler.py`) with CLI `--once`/`--schedule-interval-seconds`/`--alert`, and `RemediationManager` (`agent/remediation.py`) with disabled-by-default guardrails, confirmation tokens, DDL blocks, and audit logging.
 6. **Remaining — Workspace & UX Polish (D2, D7) and CI/Observability (P3–P5):** Keep `SKILL.md` (**D7**) untracked; optionally replace blocking `asyncio.run(...)` in `streamlit_app.py` with incremental progress updates (**D2**) and add GitHub Actions CI + structured logging (`run_id`).
