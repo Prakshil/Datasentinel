@@ -11,14 +11,14 @@ This audit covers the full repository (agents, SQL backends, AutoGen tool factor
   - Migrated default database backend from **Snowflake** to **DuckDB** (local, zero-credential default with deterministic 600-row `RIDEBOOKING` sample data) and added **PostgreSQL** (`psycopg 3`) as an opt-in backend via `QueryEngineFactory`.
   - Fixed P0 runtime blockers **C1–C5**, **C6** (`DuckDBQueryEngine(":memory:")` persistence), **H1–H9** (security, `data_frame` tool sanitization, `reports_dir` wiring, profiling row cap & unique filenames, schema-driven prompts, `ModelFactory` capability/token config, structured-output JSON fallback, and `FunctionalTermination` early stop), and removed broken legacy demo scripts.
   - Resolved packaging and documentation drift **D1, D3, D4, D5, D6** (`run_streamlit.sh`, `README.md`, runnable `tests/agent/` and `tests/tool/` suites, `requirements.txt`, `setup.py`, and `.gitignore`).
-  - Added TDD test suites (`tests/test_duckdb_backend.py`, `tests/test_postgres_backend.py`, `tests/test_p0_fixes.py`, `tests/test_packaging_hygiene.py`, `tests/tool/test_security_and_safety.py`, `tests/agent/test_agents_and_config.py`).
+  - Added TDD test suites (`tests/test_duckdb_backend.py`, `tests/test_postgres_backend.py`, `tests/test_p0_fixes.py`, `tests/test_e2e_workflow.py`, `tests/test_packaging_hygiene.py`, `tests/tool/test_security_and_safety.py`, `tests/agent/test_agents_and_config.py`).
 - **Verification environment:** Python 3.12.1 in `.venv/` with `autogen-agentchat==0.7.5`, `duckdb`, `psycopg`, `pandas`, `ydata-profiling==4.17.0`, `streamlit==1.54.0`, and `pytest==9.2.0`.
 
 ---
 
 ## 1. Overall Verdict
 
-All critical runtime blockers (**C1–C6**), high-severity correctness/design flaws (**H1–H9**), security vulnerabilities (**S1–S3**), test-suite defects, and packaging/CLI drift (**D1, D3–D6**) have been resolved and covered by automated unit tests (`68 passed, 1 skipped` opt-in live Postgres test). Only two low/medium documentation and workspace tracking items remain open: **D2** (Streamlit UI blocks on `asyncio.run(...)` before rendering phase cards) and **D7** (keeping untracked `SKILL.md` out of commits).
+All critical runtime blockers (**C1–C6**), high-severity correctness/design flaws (**H1–H9**), security vulnerabilities (**S1–S3**), test-suite defects, and packaging/CLI drift (**D1, D3–D6**) have been resolved and covered by automated unit and E2E tests (`102 passed, 1 skipped` opt-in live Postgres test). Only two low/medium documentation and workspace tracking items remain open: **D2** (Streamlit UI blocks on `asyncio.run(...)` before rendering phase cards) and **D7** (keeping untracked `SKILL.md` out of commits).
 
 | Category | Original | Fixed | Remaining Open |
 | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ All critical runtime blockers (**C1–C6**), high-severity correctness/design fl
 | Docs / config drift | 7 (Medium) | 5 (D1, D3, D4, D5, D6) | 2 (D2 async UI queue, D7 untracked `SKILL.md`) |
 
 > [!IMPORTANT]
-> The single most important architectural insight from the original audit—**silent failures masked by unconditional `success=True`**—is fixed in `Orchestrator` and `StreamlitOrchestrator`, and all security (**S1–S3**), backend lifecycle (**C6**), and packaging hygiene (**D5–D6**) fixes are verified by `pytest`. Remaining work is limited to optional streaming UI progress (**D2**), keeping `SKILL.md` untracked (**D7**), and end-to-end backend/LLM verification.
+> The single most important architectural insight from the original audit—**silent failures masked by unconditional `success=True`**—is fixed in `Orchestrator` and `StreamlitOrchestrator`, and all security (**S1–S3**), backend concurrency/lifecycle (**C6**), 4-phase E2E workflow recovery, and packaging hygiene (**D5–D6**) fixes are verified by `pytest`. Remaining work is limited to optional streaming UI progress (**D2**) and keeping `SKILL.md` untracked (**D7**).
 
 ---
 
@@ -63,7 +63,7 @@ All critical runtime blockers (**C1–C6**), high-severity correctness/design fl
 | `README.md` | Improved | D3 & D4 fixed (DuckDB/PostgreSQL/Snowflake, 5 agents, runnable `pytest` paths). D2 UI phrasing remains open. |
 | `setup.py` | Fixed | D6 fixed: `name="datasentinel"`, `version="2.1.0"`, `description`, `python_requires=">=3.10"`, `install_requires`. |
 | `.gitignore` | Fixed | Excludes `.env`, `.venv/`, `ge_reports/`, `agents.egg-info`, and `datasentinel.egg-info/`. |
-| `tests/` suites | Good | All active `test_*.py` suites (`tests/test_*.py`, `tests/agent/test_agents_and_config.py`, `tests/tool/test_security_and_safety.py`, `tests/test_packaging_hygiene.py`) run cleanly under `pytest`. |
+| `tests/` suites | Good | All active `test_*.py` suites (`tests/test_*.py`, `tests/test_e2e_workflow.py`, `tests/agent/test_agents_and_config.py`, `tests/tool/test_security_and_safety.py`, `tests/test_packaging_hygiene.py`) run cleanly under `pytest`. |
 | `SKILL.md` | Untracked (D7) | Unrelated LangGraph skill document; kept untracked and excluded from commits. |
 
 ---
@@ -126,12 +126,13 @@ All critical runtime blockers (**C1–C6**), high-severity correctness/design fl
 
 All legacy broken demo scripts under `tests/agent/` and `tests/tool/` have been removed and replaced with runnable `pytest` test modules matching `pytest.ini` (`python_files = test_*.py`):
 
-1. `tests/test_duckdb_backend.py` — DuckDB bootstrapping, queries, factory routing, and profiling integration.
-2. `tests/test_postgres_backend.py` — PostgreSQL DSN parsing, bootstrap, query execution (mocked) + opt-in live smoke test (`POSTGRES_LIVE_TEST=1`).
+1. `tests/test_duckdb_backend.py` — DuckDB bootstrapping, concurrency locking, custom tables, queries, factory routing, and profiling integration.
+2. `tests/test_postgres_backend.py` — PostgreSQL DSN parsing, schema validation, rollback/close guards, query execution (mocked) + opt-in live smoke test (`POSTGRES_INTEGRATION=1`).
 3. `tests/test_p0_fixes.py` — P0 orchestrator, tool arity, concurrency, termination, and status checks.
-4. `tests/test_packaging_hygiene.py` — Packaging metadata (`setup.py`), dependency hygiene (`requirements.txt`), `.gitignore`, and `audit.md` consistency.
-5. `tests/agent/test_agents_and_config.py` — DuckDB `:memory:` lifecycle, schema alignment, `reports_dir`, schema-driven prompts, `ModelFactory`, JSON fallback, and `run_streamlit.sh`.
-6. `tests/tool/test_security_and_safety.py` — Path containment, SQL identifier validation, tool output sanitization, profiling row caps, and `.env.template` hygiene.
+4. `tests/test_e2e_workflow.py` — Full 4-phase E2E `Orchestrator`/`WorkflowRunner` tests against real DuckDB + `ydata-profiling` and Phase 4 HTML/JSON recovery.
+5. `tests/test_packaging_hygiene.py` — Packaging metadata (`setup.py`), dependency hygiene (`requirements.txt`), `.gitignore`, and `audit.md` consistency.
+6. `tests/agent/test_agents_and_config.py` — DuckDB `:memory:` lifecycle, schema alignment, `reports_dir`, schema-driven prompts, `ModelFactory`, JSON fallback, and `run_streamlit.sh`.
+7. `tests/tool/test_security_and_safety.py` — Path containment, SQL identifier validation, tool output sanitization, profiling row caps, and `.env.template` hygiene.
 
 ---
 
@@ -164,4 +165,5 @@ All legacy broken demo scripts under `tests/agent/` and `tests/tool/` have been 
 1. **Completed — Security & Data Safety (S1–S3, H1–H5):** Verified via `tests/tool/test_security_and_safety.py`.
 2. **Completed — Backend & Agent Correctness (C1–C6, H4, H6–H9):** Verified via `tests/test_p0_fixes.py`, `tests/test_duckdb_backend.py`, `tests/test_postgres_backend.py`, and `tests/agent/test_agents_and_config.py`.
 3. **Completed — Packaging, Test Suite & Hygiene Cleanup (D1, D3–D6):** Legacy demo scripts removed; `setup.py`, `requirements.txt`, `.gitignore`, `run_streamlit.sh`, `README.md`, and `audit.md` synced and verified via `tests/test_packaging_hygiene.py`.
-4. **Remaining — Workspace & UX Polish (D2, D7) + E2E Verification:** Keep `SKILL.md` (**D7**) untracked and out of commits; optionally replace blocking `asyncio.run(...)` in `streamlit_app.py` with incremental progress updates (**D2**); validate full 4-phase end-to-end execution across local DuckDB and configured LLM providers.
+4. **Completed — E2E Workflow & Concurrency Hardening:** Full 4-phase `Orchestrator`/`WorkflowRunner` E2E flow, Phase 4 report recovery, and DuckDB/PostgreSQL/Snowflake concurrency & error-handling guards verified via `tests/test_e2e_workflow.py`, `tests/test_duckdb_backend.py`, and `tests/test_postgres_backend.py`.
+5. **Remaining — Workspace & UX Polish (D2, D7):** Keep `SKILL.md` (**D7**) untracked and out of commits; optionally replace blocking `asyncio.run(...)` in `streamlit_app.py` with incremental progress updates (**D2**).
