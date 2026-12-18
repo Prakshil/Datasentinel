@@ -3,6 +3,7 @@ __pycache__/
 venv/
 .env
 ge_reports/
+data/
 .DS_Store
 agents.egg-info
 datasentinel.egg-info/
