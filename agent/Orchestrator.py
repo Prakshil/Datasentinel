@@ -38,6 +38,7 @@ from pydantic import BaseModel, ValidationError
 from agent.config import Settings
 from agent.DataAgent import DataAgent, DataAgentReport
 from agent.DataProfilingAgent import DataProfilingAgent, DataProfilingReport
+from agent.history import QualityHistoryStore, compute_quality_score
 from agent.html_sanitizer import sanitize_report_html
 from agent.model.ModelFactory import ModelFactory
 from agent.observability import prune_old_runs, reset_run_context, set_run_context
@@ -257,6 +258,7 @@ class Orchestrator:
         model_client: Optional[Any] = None,
         query_engine: Optional[Any] = None,
         schema: Optional[dict[str, Any]] = None,
+        history_store: Optional[Any] = None,
     ):
         """
         Initialize the Orchestrator with centralized settings and shared dependencies.
@@ -281,6 +283,7 @@ class Orchestrator:
         self._last_report_path: Optional[Path] = None
         self._query_engine = query_engine
         self._model_client = model_client
+        self._history_store = history_store
         self.schema = schema
 
         if self.schema is None and self._query_engine is not None:
@@ -289,6 +292,8 @@ class Orchestrator:
                 schema_path=self.settings.schema_path,
                 target_table=self.settings.target_table,
                 introspect=self.settings.schema_introspection,
+                include_all_tables=self.settings.multi_table_enabled,
+                max_tables=self.settings.max_tables,
             )
 
         # Initialize the agents that run sequentially. Investigation agents are
@@ -337,6 +342,8 @@ class Orchestrator:
             schema_path=self.settings.schema_path,
             target_table=self.settings.target_table,
             introspect=True,
+            include_all_tables=self.settings.multi_table_enabled,
+            max_tables=self.settings.max_tables,
         )
         if discovered:
             self.schema = discovered
@@ -691,6 +698,7 @@ class Orchestrator:
                 print(f"\n⚠️ {results['error']}")
 
             # Save successful and failed runs alike so the outcome is auditable.
+            self._record_run_history(results)
             self._save_results(results)
             retention = getattr(getattr(self, "settings", None), "artifact_retention_count", 0)
             if retention > 0:
@@ -1205,11 +1213,36 @@ class Orchestrator:
 
         return report_path
     
+    def _record_run_history(self, results: Dict[str, Any]) -> None:
+        """Compute quality score and optionally persist run summary into DuckDB history."""
+        results["quality_score"] = compute_quality_score(
+            results.get("analysis"),
+            success=bool(results.get("success", False)),
+        )
+        store = getattr(self, "_history_store", None)
+        settings = getattr(self, "settings", None)
+        if store is None:
+            if settings is None or not getattr(settings, "history_enabled", False):
+                return
+            active_store: Any = QualityHistoryStore(settings.history_db_path)
+        else:
+            active_store = store
+        try:
+            target_table = (
+                (getattr(self, "schema", None) or {}).get("table_name")
+                or (settings.target_table if settings is not None else None)
+            )
+            backend = settings.db_backend if settings is not None else "duckdb"
+            active_store.record_run(results, target_table=target_table, backend=backend)
+        except Exception as exc:  # noqa: BLE001 - history recording should never crash workflow
+            print(f"⚠️ Could not record run history: {exc}")
+
     def _save_results(self, results: Dict[str, Any]) -> None:
         """Save complete workflow results to JSON file (both reports_dir and per-run dir)."""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         
         # Convert Pydantic models to dicts for JSON serialization
+        results["quality_score"] = results.get("quality_score", 0.0)
         json_results: Dict[str, Any] = {
             "run_id": results.get("run_id"),
             "run_dir": results.get("run_dir"),
@@ -1220,6 +1253,7 @@ class Orchestrator:
             "timestamp": timestamp,
             "success": results["success"],
             "cancelled": results.get("cancelled", False),
+            "quality_score": results.get("quality_score"),
             "phase_status": results.get("phase_status", {}),
             "phase_timings": results.get("phase_timings", {}),
         }

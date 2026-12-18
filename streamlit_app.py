@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 import streamlit as st
 
 from agent.config import Settings
+from agent.history import QualityHistoryStore
 from agent.html_sanitizer import sanitize_report_html
 from agent.Orchestrator import Orchestrator
 
@@ -428,6 +429,40 @@ def drain_progress_queue(
     return final_results
 
 
+def render_quality_trends(runs: list[Dict[str, Any]]) -> None:
+    """Render historical quality scores, delta metric, and trend table."""
+    st.markdown("### 📈 Quality Trends")
+    if not runs:
+        st.info("No historical runs recorded yet.")
+        return
+
+    latest_score = float(runs[0].get("quality_score", 0.0))
+    prev_score = float(runs[1].get("quality_score", 0.0)) if len(runs) > 1 else None
+    delta = round(latest_score - prev_score, 2) if prev_score is not None else None
+    cols = st.columns(2)
+    with cols[0]:
+        st.metric("Latest Quality Score", latest_score, delta)
+    with cols[1]:
+        st.metric("Recorded Runs", len(runs), None)
+
+    chart_points = [float(r.get("quality_score", 0.0)) for r in reversed(runs)]
+    if hasattr(st, "line_chart"):
+        st.line_chart(chart_points)
+    if hasattr(st, "dataframe"):
+        st.dataframe(
+            [
+                {
+                    "run_id": r.get("run_id"),
+                    "quality_score": r.get("quality_score"),
+                    "issues": r.get("issue_count"),
+                    "goal": r.get("goal"),
+                    "created_at": r.get("created_at"),
+                }
+                for r in runs[:10]
+            ]
+        )
+
+
 def list_saved_runs(reports_dir: Path | str) -> list[Dict[str, Any]]:
     """Return saved workflow run summaries sorted newest-first."""
     root = Path(reports_dir)
@@ -761,7 +796,17 @@ def main():
         
         st.markdown("---")
         render_logs(st.session_state.logger.get_logs())
-    
+
+    history_path = Path(Settings.from_env(load_env=False).history_db_path)
+    if history_path.exists() and hasattr(st, "expander"):
+        try:
+            history_runs = QualityHistoryStore(history_path).list_runs(limit=15)
+            if history_runs:
+                with st.expander("📈 Historical Quality Trends", expanded=False):
+                    render_quality_trends(history_runs)
+        except Exception:
+            pass
+
     # Footer
     st.markdown("---")
     st.markdown("""

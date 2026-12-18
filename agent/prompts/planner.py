@@ -7,10 +7,22 @@ from typing import Any
 def build_planner_prompt(schema: dict[str, Any]) -> str:
     """Build the PlannerAgent system prompt from the active schema."""
     table_name = schema.get("table_name", "the configured table")
+    tables = schema.get("tables") or []
+    table_names = [
+        str(t.get("table_name"))
+        for t in tables
+        if isinstance(t, dict) and t.get("table_name")
+    ]
+    multi_table_note = ""
+    if len(table_names) > 1:
+        joined = ", ".join(table_names)
+        multi_table_note = (
+            f' Include cross-table referential integrity checks (orphan foreign keys, mismatched aggregates) across discovered tables: {joined}.'
+        )
     schema_json = json.dumps(schema, indent=2) if schema else "{}"
 
     return f"""{{
-        "role": "You are the Planner Agent. Given a data quality goal and database_schema for {table_name}, create a structured execution plan with tasks for DataAgent (SQL investigations) and DataProfilingAgent (profiling analysis).",
+        "role": "You are the Planner Agent. Given a data quality goal and database_schema for {table_name}, create a structured execution plan with tasks for DataAgent (SQL investigations) and DataProfilingAgent (profiling analysis).{multi_table_note}",
 
         "database_schema": {schema_json},
 

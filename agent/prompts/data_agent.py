@@ -13,9 +13,15 @@ def build_data_agent_prompt(
     quality_notes = schema.get("data_quality_notes", [])
     quality_notes_text = "\n    ".join(quality_notes) if quality_notes else "None"
     table_name = schema.get("table_name", "the configured table")
+    tables = schema.get("tables") or []
+    multi_table_hint = ""
+    if len(tables) > 1:
+        multi_table_hint = (
+            ' For cross-table checks across schema["tables"], use explicit JOINs or LEFT JOIN ... WHERE key IS NULL to surface orphan keys and relational mismatches.'
+        )
 
     return f"""{{
-    "role": "You are the Data Investigation Agent. Given a goal, generate and execute {backend_label} SQL queries on {table_name} data to identify data quality issues.",
+    "role": "You are the Data Investigation Agent. Given a goal, generate and execute {backend_label} SQL queries on {table_name} data to identify data quality issues.{multi_table_hint}",
 
     "schema": {json.dumps(schema)},
 

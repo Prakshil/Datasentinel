@@ -60,6 +60,12 @@ class Settings(BaseModel):
     schema_introspection: bool = True
     target_table: Optional[str] = None
     schema_path: Optional[str] = None
+    multi_table_enabled: bool = False
+    max_tables: int = Field(default=10, ge=1, le=50)
+
+    # Quality history
+    history_enabled: bool = True
+    history_db_path: str = "./data/datasentinel_history.duckdb"
 
     # LLM configuration
     openai_api_key: Optional[str] = None
@@ -116,6 +122,12 @@ class Settings(BaseModel):
             "schema_introspection": _env_bool("SCHEMA_INTROSPECTION", True),
             "target_table": _env_optional_str("TARGET_TABLE"),
             "schema_path": _env_optional_str("SCHEMA_PATH"),
+            "multi_table_enabled": _env_bool("MULTI_TABLE_ENABLED", False),
+            "max_tables": _env_int("MAX_TABLES", 10),
+            "history_enabled": _env_bool("HISTORY_ENABLED", True),
+            "history_db_path": (
+                _env_optional_str("HISTORY_DB_PATH") or "./data/datasentinel_history.duckdb"
+            ),
             "openai_api_key": _env_optional_str("OPENAI_API_KEY"),
             "openai_base_url": (
                 _env_optional_str("OPENAI_BASE_URL")
