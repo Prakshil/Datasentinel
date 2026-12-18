@@ -9,7 +9,7 @@ This tool uses Personal Access Token (PAT) authentication only for secure, progr
 Environment Variables Required:
 - SNOWFLAKE_ACCOUNT: Snowflake account identifier (required)
 - SNOWFLAKE_USER: Username for authentication (required)
-- SNOWFLAKE_TOKEN: Personal Access Token (PAT) for OAuth authentication (required)
+- SNOWFLAKE_PASSWORD: Password or Personal Access Token (PAT) for authentication (required)
 
 Optional Parameters:
 - SNOWFLAKE_WAREHOUSE: Warehouse name (optional, can be set in connection)
@@ -23,6 +23,7 @@ To obtain a PAT token, log into Snowflake and generate one from your user profil
 """
 
 import os
+import re
 import logging
 from typing import Dict, Any, Optional, List
 from contextlib import contextmanager
@@ -30,6 +31,8 @@ import pandas as pd
 import snowflake.connector
 from snowflake.connector import DictCursor
 from dotenv import load_dotenv
+
+_SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_$.\- ]+$")
 
 
 class SnowflakeQueryEngine:
@@ -259,6 +262,21 @@ class SnowflakeQueryEngine:
                 "return_format": return_format
             }
     
+    @staticmethod
+    def _validate_identifier(value: str, field_name: str) -> str:
+        """Validate a metadata identifier against SQL injection characters."""
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Invalid {field_name}: must be a non-empty string")
+        cleaned = value.strip()
+        if (
+            not _SAFE_IDENTIFIER_RE.fullmatch(cleaned)
+            or "--" in cleaned
+            or "/*" in cleaned
+            or "*/" in cleaned
+        ):
+            raise ValueError(f"Invalid {field_name}: unsafe characters in {value!r}")
+        return cleaned
+
     def get_table_info(self, table_name: str, schema: str, database: str) -> Dict[str, Any]:
         """
         Get information about a specific table including column details.
@@ -272,12 +290,16 @@ class SnowflakeQueryEngine:
             Dict[str, Any]: Table information including columns and data types
         """
         try:
+            safe_table = self._validate_identifier(table_name, "table_name")
+            safe_schema = self._validate_identifier(schema, "schema") if schema else ""
+            safe_database = self._validate_identifier(database, "database") if database else ""
+
             # Build the query to get table information
-            table_ref = table_name
-            if schema:
-                table_ref = f"{schema}.{table_name}"
-            if database:
-                table_ref = f"{database}.{table_ref}"
+            table_ref = safe_table
+            if safe_schema:
+                table_ref = f"{safe_schema}.{table_ref}"
+            if safe_database:
+                table_ref = f"{safe_database}.{table_ref}"
             
             # Query to get column information
             info_query = f"""
@@ -289,9 +311,9 @@ class SnowflakeQueryEngine:
                 ORDINAL_POSITION,
                 COMMENT
             FROM INFORMATION_SCHEMA.COLUMNS 
-            WHERE TABLE_NAME = '{table_name.upper()}'
-            {f"AND TABLE_SCHEMA = '{schema.upper()}'" if schema else ""}
-            {f"AND TABLE_CATALOG = '{database.upper()}'" if database else ""}
+            WHERE TABLE_NAME = '{safe_table.upper()}'
+            {f"AND TABLE_SCHEMA = '{safe_schema.upper()}'" if safe_schema else ""}
+            {f"AND TABLE_CATALOG = '{safe_database.upper()}'" if safe_database else ""}
             ORDER BY ORDINAL_POSITION
             """
             
@@ -328,6 +350,9 @@ class SnowflakeQueryEngine:
             Dict[str, Any]: List of tables with metadata
         """
         try:
+            safe_schema = self._validate_identifier(schema, "schema") if schema else ""
+            safe_database = self._validate_identifier(database, "database") if database else ""
+
             query = """
             SELECT 
                 TABLE_CATALOG as DATABASE_NAME,
@@ -342,17 +367,17 @@ class SnowflakeQueryEngine:
             """
             
             conditions = []
-            if schema:
-                conditions.append(f"TABLE_SCHEMA = '{schema.upper()}'")
-            if database:
-                conditions.append(f"TABLE_CATALOG = '{database.upper()}'")
+            if safe_schema:
+                conditions.append(f"TABLE_SCHEMA = '{safe_schema.upper()}'")
+            if safe_database:
+                conditions.append(f"TABLE_CATALOG = '{safe_database.upper()}'")
             
             if conditions:
                 query += " AND " + " AND ".join(conditions)
             
             query += " ORDER BY TABLE_SCHEMA, TABLE_NAME"
             
-            result = self.execute_query(query, f"List tables in {schema or 'current schema'}", "dict")
+            result = self.execute_query(query, f"List tables in {safe_schema or 'current schema'}", "dict")
             
             if result["success"]:
                 return {

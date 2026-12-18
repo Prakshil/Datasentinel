@@ -28,16 +28,23 @@ class ProfilingReportReaderTool:
     
     Attributes:
         reports_dir (Path): Default directory for reading reports
+        max_bytes (int): Maximum allowed file size in bytes
         logger (logging.Logger): Logger instance for the tool
     """
     
-    def __init__(self, reports_dir: str = "ge_reports"):
+    DEFAULT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
+
+    def __init__(self, reports_dir: str = "ge_reports", max_bytes: int = DEFAULT_MAX_BYTES):
         """
         Initialize the ProfilingReportReaderTool.
         
         Args:
             reports_dir (str): Default directory path for reading reports
+            max_bytes (int): Maximum allowed JSON file size in bytes
         """
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer")
+
         # Set up logging
         log_level = os.environ.get('LOG_LEVEL', 'ERROR').upper()
         numeric_level = getattr(logging, log_level, logging.ERROR)
@@ -46,19 +53,50 @@ class ProfilingReportReaderTool:
         
         # Set default reports directory
         self.reports_dir = Path(reports_dir)
+        self.max_bytes = max_bytes
         
         self.logger.info(f"ProfilingReportReaderTool initialized. Default reports directory: {self.reports_dir}")
     
+    def _resolve_safe_path(self, file_path: str) -> Path:
+        """Resolve ``file_path`` and verify it stays strictly within ``reports_dir``."""
+        if not file_path or not file_path.strip():
+            raise ValueError("file_path cannot be empty")
+
+        reports_root = self.reports_dir.resolve()
+        candidate = Path(file_path.strip())
+
+        if not candidate.is_absolute():
+            # Strip leading reports_dir prefix (e.g. "ge_reports/file.json") to avoid duplication.
+            raw_norm = file_path.strip().replace("\\", "/")
+            dir_norm = str(self.reports_dir).replace("\\", "/").rstrip("/")
+            name_norm = self.reports_dir.name
+            for prefix in (f"{dir_norm}/", f"{name_norm}/"):
+                if prefix != "/" and raw_norm.startswith(prefix):
+                    candidate = Path(raw_norm[len(prefix):])
+                    break
+            resolved = (reports_root / candidate).resolve()
+        else:
+            resolved = candidate.resolve()
+
+        if not resolved.is_relative_to(reports_root):
+            raise PermissionError(
+                f"Access denied: path '{file_path}' is outside the reports directory '{reports_root}'"
+            )
+
+        if resolved.suffix.lower() != ".json":
+            raise ValueError(f"Only .json profiling reports can be read, got '{resolved.name}'")
+
+        return resolved
+
     def read_json_report(self, file_path: str, pretty_print: bool) -> Dict[str, Any]:
         """
         Read a JSON profiling report and return it as a string.
         
-        This method reads a JSON file containing a data profiling report and converts
-        it to a string format that can be easily consumed by agents. It supports both
-        absolute and relative file paths.
+        This method reads a JSON file containing a data profiling report within
+        ``reports_dir`` and converts it to a string format for agents.
         
         Args:
-            file_path (str): Path to the JSON report file (absolute or relative to reports_dir)
+            file_path (str): Path to the JSON report file (relative to reports_dir, or inside reports_dir)
             pretty_print (bool): If True, format the JSON with indentation for readability
             
         Returns:
@@ -68,23 +106,9 @@ class ProfilingReportReaderTool:
                 - file_path (str): The path to the file that was read
                 - error (str): Error message (if success=False)
         """
+        path: Path | None = None
         try:
-            # Convert to Path object
-            path = Path(file_path)
-            
-            # If path is relative, try to resolve it relative to reports_dir
-            if not path.is_absolute():
-                # Check if the file_path already starts with the reports_dir
-                # to avoid duplication like ge_reports/ge_reports/...
-                file_path_str = str(path)
-                reports_dir_str = str(self.reports_dir)
-                
-                if file_path_str.startswith(reports_dir_str + '/') or file_path_str.startswith(reports_dir_str + '\\'):
-                    # Path already includes reports_dir, use as-is
-                    path = Path(file_path)
-                else:
-                    # Append to reports_dir
-                    path = self.reports_dir / path
+            path = self._resolve_safe_path(file_path)
             
             # Check if file exists
             if not path.exists():
@@ -99,6 +123,19 @@ class ProfilingReportReaderTool:
             # Check if it's a file (not a directory)
             if not path.is_file():
                 error_msg = f"Path is not a file: {path}"
+                self.logger.error(error_msg)
+                return {
+                    "success": False,
+                    "error": error_msg,
+                    "file_path": str(path)
+                }
+
+            file_size = path.stat().st_size
+            if file_size > self.max_bytes:
+                error_msg = (
+                    f"File size ({file_size} bytes) exceeds maximum allowed limit "
+                    f"({self.max_bytes} bytes)"
+                )
                 self.logger.error(error_msg)
                 return {
                     "success": False,

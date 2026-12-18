@@ -19,10 +19,12 @@ Required environment variables depend on the selected backend. See
 """
 
 import os
+import re
 import logging
 from typing import Dict, Any, Optional
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 import json
 import pandas as pd
 from dotenv import load_dotenv
@@ -50,14 +52,23 @@ class SnowflakeDataProfilingTool:
         reports_dir (Path): Directory for storing generated reports
     """
     
-    def __init__(self, reports_dir: str = "ge_reports"):
+    DEFAULT_MAX_ROWS = 100_000
+
+    def __init__(self, reports_dir: str = "ge_reports", max_rows: Optional[int] = None):
         """
         Initialize the SnowflakeDataProfilingTool.
         
         Args:
             reports_dir (str): Directory path for storing generated reports
+            max_rows (Optional[int]): Maximum rows to profile per run (defaults to PROFILING_MAX_ROWS or 100,000)
         """
         load_dotenv()
+
+        env_max = os.getenv("PROFILING_MAX_ROWS")
+        resolved_max = max_rows if max_rows is not None else (int(env_max) if env_max else self.DEFAULT_MAX_ROWS)
+        if resolved_max <= 0:
+            raise ValueError("max_rows must be a positive integer")
+        self.max_rows = resolved_max
         
         # Initialize the configured query engine (DuckDB by default)
         self.query_engine = get_query_engine()
@@ -74,6 +85,19 @@ class SnowflakeDataProfilingTool:
         
         self.logger.info(f"DataProfilingTool initialized. Reports will be saved to: {self.reports_dir}")
     
+    def _apply_row_limit(self, query: str) -> str:
+        """Strip trailing semicolons and wrap SELECT/WITH queries with a row cap."""
+        clean_query = query.strip().rstrip(";").strip()
+        if clean_query.lstrip("(").upper().startswith(("SELECT", "WITH")):
+            return f"SELECT * FROM ({clean_query}) AS _ds_profile_limit LIMIT {self.max_rows}"
+        return clean_query
+
+    @staticmethod
+    def _safe_table_slug(table_name: str) -> str:
+        """Sanitize table_name so report filenames cannot escape reports_dir."""
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "_", table_name or "").strip("_")
+        return slug or "dataset"
+
     def profile_data(
         self,
         query: str,
@@ -86,9 +110,9 @@ class SnowflakeDataProfilingTool:
         """
         Profile a dataset from a configured-backend query using ydata-profiling.
         
-        This method executes the provided SQL query, retrieves the data,
-        profiles it using ydata-profiling, and generates comprehensive HTML and/or JSON reports
-        with extensive statistics, correlations, missing values analysis, and visualizations.
+        This method executes the provided SQL query (capped at ``self.max_rows``),
+        retrieves the data, profiles it using ydata-profiling, and generates
+        comprehensive HTML and/or JSON reports.
         
         Args:
             query (str): SQL query to execute
@@ -105,9 +129,11 @@ class SnowflakeDataProfilingTool:
             self.logger.info(f"Starting data profiling for query: {query}")
             if goal:
                 self.logger.info(f"Profiling goal: {goal}")
+
+            bounded_query = self._apply_row_limit(query)
             
             # Execute query to get data
-            query_result = self.query_engine.execute_query(query, goal, "dataframe")
+            query_result = self.query_engine.execute_query(bounded_query, goal, "dataframe")
             
             if not query_result['success']:
                 return {
@@ -116,8 +142,10 @@ class SnowflakeDataProfilingTool:
                     "query": query
                 }
             
-            # Get dataframe from query result
+            # Get dataframe from query result and enforce row cap in-memory too
             df = query_result['data_frame']
+            if len(df) > self.max_rows:
+                df = df.iloc[:self.max_rows].copy()
             
             if df.empty:
                 return {
@@ -205,7 +233,8 @@ class SnowflakeDataProfilingTool:
         """
         try:
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            html_filename = f"{table_name}_profile_{timestamp}.html"
+            safe_name = self._safe_table_slug(table_name)
+            html_filename = f"{safe_name}_profile_{timestamp}_{uuid4().hex[:6]}.html"
             html_path = self.reports_dir / html_filename
             
             # Generate HTML report using ydata-profiling
@@ -239,7 +268,8 @@ class SnowflakeDataProfilingTool:
         """
         try:
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            json_filename = f"{table_name}_profile_{timestamp}.json"
+            safe_name = self._safe_table_slug(table_name)
+            json_filename = f"{safe_name}_profile_{timestamp}_{uuid4().hex[:6]}.json"
             json_path = self.reports_dir / json_filename
             
             # Use the built-in JSON export from ydata-profiling
