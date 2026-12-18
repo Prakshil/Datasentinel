@@ -17,6 +17,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
+from autogen_agentchat.agents import AssistantAgent
 from autogen_agentchat.conditions import (
     FunctionalTermination,
     MaxMessageTermination,
@@ -39,6 +40,144 @@ from agent.ReportAgent import ReportAgent, ReportResponse
 
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_HTML_FENCE_RE = re.compile(r"```(?:html)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_HTML_FIELD_RE = re.compile(r'"html"\s*:\s*"', re.DOTALL)
+_REPORT_COMPLETE_TAIL_RE = re.compile(r"\s*REPORT_COMPLETE\s*$", re.IGNORECASE)
+
+
+def _extract_json_candidates(raw_text: str) -> list[Any]:
+    """Yield candidate parsed JSON dicts from fenced blocks or embedded objects."""
+    candidates: list[Any] = []
+    fenced = _JSON_FENCE_RE.search(raw_text)
+    if fenced:
+        fenced_body = fenced.group(1).strip()
+        if fenced_body.startswith("{"):
+            try:
+                candidates.append(json.loads(fenced_body))
+            except json.JSONDecodeError:
+                pass
+
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        brace_idx = raw_text.find("{", idx)
+        if brace_idx == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(raw_text, brace_idx)
+        except json.JSONDecodeError:
+            idx = brace_idx + 1
+            continue
+        if isinstance(obj, dict):
+            candidates.append(obj)
+        idx = max(end_idx, brace_idx + 1)
+    return candidates
+
+
+def _unescape_partial_json_string(raw_text: str, start_idx: int) -> str:
+    """Decode a JSON string value starting after its opening quote, even if truncated."""
+    chars: list[str] = []
+    i = start_idx
+    length = len(raw_text)
+    simple_escapes = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+    while i < length:
+        ch = raw_text[i]
+        if ch == '"':
+            break
+        if ch == "\\":
+            if i + 1 >= length:
+                break
+            nxt = raw_text[i + 1]
+            if nxt in simple_escapes:
+                chars.append(simple_escapes[nxt])
+                i += 2
+            elif nxt == "u" and i + 6 <= length:
+                hex_part = raw_text[i + 2 : i + 6]
+                try:
+                    chars.append(chr(int(hex_part, 16)))
+                    i += 6
+                except ValueError:
+                    chars.append(nxt)
+                    i += 2
+            else:
+                chars.append(nxt)
+                i += 2
+        else:
+            chars.append(ch)
+            i += 1
+    return "".join(chars)
+
+
+def _normalize_html_fragment(raw_html: str) -> Optional[str]:
+    """Strip REPORT_COMPLETE/fences and close truncated HTML documents if needed."""
+    cleaned = _REPORT_COMPLETE_TAIL_RE.sub("", raw_html.strip()).strip()
+    cleaned = re.sub(r"^```(?:html)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    if not cleaned:
+        return None
+
+    lower = cleaned.lower()
+    looks_like_html = (
+        "<!doctype html" in lower
+        or "<html" in lower
+        or ("<body" in lower and "<" in cleaned)
+        or any(tag in lower for tag in ("<h1", "<h2", "<section", "<main", "<table"))
+    )
+    if not looks_like_html:
+        return None
+
+    if ("<!doctype html" in lower or "<html" in lower) and "</html>" not in lower:
+        if "<body" in lower and "</body>" not in lower:
+            cleaned += "</body>"
+        cleaned += "</html>"
+    return cleaned
+
+
+def _extract_report_from_text(raw_text: str) -> Optional[ReportResponse]:
+    """Recover a ReportResponse from JSON, prose-wrapped JSON, truncated JSON, or raw HTML."""
+    for candidate in _extract_json_candidates(raw_text):
+        try:
+            return ReportResponse.model_validate(candidate)
+        except ValidationError:
+            continue
+
+    fenced_html = _HTML_FENCE_RE.search(raw_text)
+    if fenced_html:
+        normalized = _normalize_html_fragment(fenced_html.group(1))
+        if normalized:
+            return ReportResponse(html=normalized, thoughts="REPORT_COMPLETE")
+
+    # Truncated ReportResponse JSON where "html" began before token limit cut off output.
+    field_match = _HTML_FIELD_RE.search(raw_text)
+    if field_match:
+        decoded_html = _unescape_partial_json_string(raw_text, field_match.end())
+        normalized = _normalize_html_fragment(decoded_html)
+        if normalized:
+            return ReportResponse(html=normalized, thoughts="REPORT_COMPLETE")
+
+    # Raw HTML (possibly preceded by brief prose or followed by REPORT_COMPLETE).
+    html_start = -1
+    lower_raw = raw_text.lower()
+    for marker in ("<!doctype html", "<html"):
+        pos = lower_raw.find(marker)
+        if pos != -1:
+            html_start = pos
+            break
+    if html_start != -1:
+        normalized = _normalize_html_fragment(raw_text[html_start:])
+        if normalized:
+            return ReportResponse(html=normalized, thoughts="REPORT_COMPLETE")
+
+    return None
 
 
 def extract_structured_output(messages: Sequence[Any], content_type: type) -> Optional[Any]:
@@ -47,26 +186,33 @@ def extract_structured_output(messages: Sequence[Any], content_type: type) -> Op
     Prefers ``StructuredMessage`` instances matching ``content_type``. If none
     is found (for example when a model without native structured-output support
     returns raw JSON text), falls back to validating complete JSON payloads from
-    ``TextMessage`` or ``ToolCallSummaryMessage``. Missing or invalid output is
-    reported as ``None``.
+    ``TextMessage`` or ``ToolCallSummaryMessage`` (and for ``ReportResponse``,
+    also recovers raw/fenced HTML or truncated JSON payloads). Missing or
+    invalid output is reported as ``None``.
     """
     for message in reversed(messages):
         if isinstance(message, StructuredMessage) and isinstance(message.content, content_type):
             return message.content
+
+    is_report_response = isinstance(content_type, type) and issubclass(content_type, ReportResponse)
 
     for message in reversed(messages):
         if isinstance(message, (TextMessage, ToolCallSummaryMessage)) and isinstance(message.content, str):
             raw_text = message.content.strip()
             if not raw_text:
                 continue
-            fenced = _JSON_FENCE_RE.search(raw_text)
-            candidate = fenced.group(1).strip() if fenced else raw_text
-            if not candidate.startswith("{"):
+
+            if is_report_response:
+                recovered = _extract_report_from_text(raw_text)
+                if recovered is not None:
+                    return recovered
                 continue
-            try:
-                return content_type.model_validate_json(candidate)
-            except ValidationError:
-                continue
+
+            for candidate in _extract_json_candidates(raw_text):
+                try:
+                    return content_type.model_validate(candidate)
+                except ValidationError:
+                    continue
 
     return None
 
@@ -111,6 +257,7 @@ class Orchestrator:
         
         self.max_rounds = max_rounds
         self.enable_console_output = enable_console_output
+        self._last_report_path: Optional[Path] = None
         
         # Initialize the agents that run sequentially. Investigation agents are
         # created per task below because AssistantAgent is not coroutine-safe.
@@ -197,6 +344,7 @@ class Orchestrator:
                 - report: Final HTML report from ReportAgent
                 - success: Whether the workflow completed successfully
         """
+        self._last_report_path = None
         results = {
             "goal": goal,
             "plan": None,
@@ -243,6 +391,8 @@ class Orchestrator:
                 goal, plan, investigation_results, profiling_results, analysis
             )
             results["report"] = report
+            if getattr(self, "_last_report_path", None) is not None:
+                results["report_path"] = str(self._last_report_path)
             results["phase_status"]["reporting"] = self._output_status(report)
 
             results["success"] = self._workflow_success(results["phase_status"])
@@ -269,6 +419,10 @@ class Orchestrator:
                     results["phase_status"][phase] = "failed"
             import traceback
             results["traceback"] = traceback.format_exc()
+            try:
+                self._save_results(results)
+            except Exception:
+                pass
             return results
     
     async def _run_planning_phase(self, goal: str) -> Optional[DataQualityPlan]:
@@ -484,12 +638,82 @@ class Orchestrator:
             print(f"❌ Analysis phase failed: {str(e)}")
             raise
     
+    @staticmethod
+    def _iter_exception_chain(exc: BaseException):
+        """Yield ``exc`` and any chained ``__cause__`` / ``__context__`` exceptions."""
+        seen: set[int] = set()
+        current: Optional[BaseException] = exc
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            yield current
+            current = current.__cause__ or current.__context__
+
+    @classmethod
+    def _extract_report_from_exception(cls, exc: BaseException) -> Optional[ReportResponse]:
+        """Recover complete HTML from a truncated completion object on ``exc``, if present."""
+        for err in cls._iter_exception_chain(exc):
+            completion = getattr(err, "completion", None)
+            if completion is not None:
+                choices = getattr(completion, "choices", None) or []
+                for choice in choices:
+                    msg = getattr(choice, "message", None)
+                    content = getattr(msg, "content", None)
+                    if isinstance(content, str) and "</html>" in content.lower():
+                        recovered = _extract_report_from_text(content)
+                        if recovered is not None:
+                            return recovered
+        return None
+
+    @classmethod
+    def _is_recoverable_report_error(cls, exc: BaseException) -> bool:
+        """Return True if ``exc`` reflects structured-output parsing or token-length truncation."""
+        for err in cls._iter_exception_chain(exc):
+            if isinstance(err, (ValidationError, json.JSONDecodeError)):
+                return True
+            if getattr(err, "completion", None) is not None:
+                return True
+            name = type(err).__name__
+            if name in {"LengthFinishReasonError", "ContentFilterFinishReasonError"}:
+                return True
+            msg = str(err).lower()
+            if "json" in msg or "validation" in msg or "length" in msg or "max_tokens" in msg:
+                return True
+        return False
+
+    async def _run_reporting_fallback(self, task: str, report_agent_name: str) -> Optional[ReportResponse]:
+        """Retry reporting once without strict JSON schema when structured output fails."""
+        model_client = getattr(self.report_agent, "_model_client", None)
+        if model_client is None:
+            return None
+
+        fallback_agent = AssistantAgent(
+            name=report_agent_name,
+            model_client=model_client,
+            system_message=(
+                "You are a Reporting Specialist. Output ONLY a single compact, valid HTML5 "
+                "document with minimal inline CSS summarizing the provided data quality analysis "
+                "and linking to './{profiling_html_filename}'. End with REPORT_COMPLETE."
+            ),
+            reflect_on_tool_use=False,
+            model_client_stream=False,
+            output_content_type=None,
+        )
+        termination = MaxMessageTermination(max_messages=2) | TextMentionTermination(
+            "REPORT_COMPLETE", sources=[report_agent_name]
+        )
+        team = RoundRobinGroupChat([fallback_agent], termination_condition=termination)
+        if self.enable_console_output:
+            result = await Console(team.run_stream(task=task))
+        else:
+            result = await team.run(task=task)
+        return extract_structured_output(result.messages, ReportResponse)
+
     async def _run_reporting_phase(
         self,
         goal: str,
         plan: Optional[DataQualityPlan],
-        investigation_results: Optional[DataAgentReport],
-        profiling_results: Optional[DataProfilingReport],
+        investigation_results: Optional[list[DataAgentReport]],
+        profiling_results: Optional[list[DataProfilingReport]],
         analysis: Optional[DataQualityAgentReport]
     ) -> Optional[str]:
         """
@@ -508,11 +732,13 @@ class Orchestrator:
         try:
             # Create task with all context
             task = self._create_reporting_task(goal, plan, investigation_results, profiling_results, analysis)
-            
-            # Stop on structured ReportResponse, REPORT_COMPLETE, or configured round limit.
+            report_agent_name = getattr(self.report_agent, "name", "ReportAgent")
+
+            # Stop on structured ReportResponse, REPORT_COMPLETE from ReportAgent (never user prompt),
+            # or configured round limit.
             termination = self._phase_termination(
                 ReportResponse,
-                TextMentionTermination("REPORT_COMPLETE"),
+                TextMentionTermination("REPORT_COMPLETE", sources=[report_agent_name]),
             )
             team = RoundRobinGroupChat(
                 [self.report_agent],
@@ -520,16 +746,25 @@ class Orchestrator:
                 custom_message_types=[StructuredMessage[ReportResponse]]
             )
 
-            # Run reporting
-            if self.enable_console_output:
-                result = await Console(team.run_stream(task=task))
-            else:
-                result = await team.run(task=task)
+            response: Optional[ReportResponse] = None
+            try:
+                if self.enable_console_output:
+                    result = await Console(team.run_stream(task=task))
+                else:
+                    result = await team.run(task=task)
+                response = extract_structured_output(result.messages, ReportResponse)
+            except Exception as report_exc:
+                if not self._is_recoverable_report_error(report_exc):
+                    raise
+                print(f"⚠️ Structured report extraction failed ({report_exc}); attempting recovery...")
+                response = self._extract_report_from_exception(report_exc)
 
-            # Extract report
-            response = extract_structured_output(result.messages, ReportResponse)
+            if response is None or not response.html:
+                response = await self._run_reporting_fallback(task, report_agent_name)
+
             if response and response.html:
                 report_path = self._save_html_report(response.html, goal)
+                self._last_report_path = report_path
                 print(f"✅ Report generated and saved to: {report_path}")
                 return response.html
 
@@ -650,17 +885,6 @@ class Orchestrator:
         task += "\nEnd your response with REPORT_COMPLETE when finished."
         
         return task
-
-    def _relative_report_path(self, raw_path: str) -> str:
-        """Strip configured reports_dir (or legacy ge_reports/) prefix from report paths."""
-        if not raw_path:
-            return raw_path
-        norm = raw_path.replace("\\", "/")
-        dir_norm = str(self.reports_dir).replace("\\", "/").rstrip("/")
-        for prefix in (f"{dir_norm}/", f"{self.reports_dir.name}/", "ge_reports/"):
-            if prefix != "/" and norm.startswith(prefix):
-                return norm[len(prefix):]
-        return Path(raw_path).name if dir_norm in norm else raw_path
     
     def _save_html_report(self, html: str, goal: str) -> Path:
         """Save HTML report to file."""
@@ -668,7 +892,7 @@ class Orchestrator:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         # Create safe filename from goal
         safe_goal = "".join(c if c.isalnum() or c in (' ', '_') else '_' for c in goal)
-        safe_goal = safe_goal[:50]  # Limit length
+        safe_goal = safe_goal.strip()[:50] or "report"  # Limit length
         filename = f"data_quality_report_{safe_goal}_{timestamp}.html"
         report_path = self.reports_dir / filename
         
@@ -715,7 +939,10 @@ class Orchestrator:
         
         if results.get("analysis"):
             json_results["analysis"] = results["analysis"].model_dump() if hasattr(results["analysis"], "model_dump") else str(results["analysis"])
-        
+
+        if results.get("report_path"):
+            json_results["report_path"] = results["report_path"]
+
         if results.get("error"):
             json_results["error"] = results["error"]
         
