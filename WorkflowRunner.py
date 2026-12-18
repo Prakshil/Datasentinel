@@ -4,8 +4,11 @@ import json
 import sys
 from typing import Any, Dict, Optional, Sequence
 
+from agent.alerts import AlertDispatcher
 from agent.config import Settings
+from agent.history import QualityHistoryStore
 from agent.Orchestrator import Orchestrator
+from agent.scheduler import ScheduledMonitor
 
 
 async def run_data_quality_analysis(
@@ -89,22 +92,85 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Print summary result as JSON to stdout",
     )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single monitoring cycle via ScheduledMonitor",
+    )
+    parser.add_argument(
+        "--schedule-interval-seconds",
+        type=float,
+        default=None,
+        help="Run recurring monitoring cycles separated by this interval in seconds",
+    )
+    parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=None,
+        help="Optional maximum number of scheduled cycles before exiting",
+    )
+    parser.add_argument(
+        "--alert",
+        action="store_true",
+        help="Evaluate quality alert thresholds and dispatch Slack/webhook/email alerts",
+    )
     return parser.parse_args(argv)
 
 
 def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     """Execute the CLI workflow and return process exit code (0 on success, 1 on failure)."""
     args = parse_args(argv)
-    results = asyncio.run(
-        run_data_quality_analysis(
-            goal=args.goal,
-            reports_dir=args.reports_dir,
-            max_rounds=args.max_rounds,
-            enable_console=not args.quiet,
-            backend=args.backend,
-            target_table=args.target_table,
+
+    if args.once or args.schedule_interval_seconds is not None or args.alert:
+        settings = Settings.from_env(load_env=False)
+        history_store = (
+            QualityHistoryStore(settings.history_db_path)
+            if settings.history_enabled
+            else None
         )
-    )
+        monitor = ScheduledMonitor(
+            runner=run_data_quality_analysis,
+            dispatcher=AlertDispatcher(settings),
+            history_store=history_store,
+        )
+        if args.schedule_interval_seconds is not None and not args.once:
+            cycle_results = asyncio.run(
+                monitor.run_loop(
+                    goal=args.goal,
+                    interval_seconds=args.schedule_interval_seconds,
+                    max_iterations=args.max_iterations,
+                    reports_dir=args.reports_dir,
+                    max_rounds=args.max_rounds,
+                    enable_console=not args.quiet,
+                    backend=args.backend,
+                    target_table=args.target_table,
+                    send_alerts=args.alert,
+                )
+            )
+            results = cycle_results[-1] if cycle_results else {"goal": args.goal, "success": False}
+        else:
+            results = asyncio.run(
+                monitor.run_once(
+                    goal=args.goal,
+                    reports_dir=args.reports_dir,
+                    max_rounds=args.max_rounds,
+                    enable_console=not args.quiet,
+                    backend=args.backend,
+                    target_table=args.target_table,
+                    send_alerts=args.alert,
+                )
+            )
+    else:
+        results = asyncio.run(
+            run_data_quality_analysis(
+                goal=args.goal,
+                reports_dir=args.reports_dir,
+                max_rounds=args.max_rounds,
+                enable_console=not args.quiet,
+                backend=args.backend,
+                target_table=args.target_table,
+            )
+        )
 
     if args.json_output:
         summary_payload = {

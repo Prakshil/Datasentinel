@@ -86,6 +86,19 @@ class Settings(BaseModel):
     llm_max_retries: int = Field(default=2, ge=0)
     artifact_retention_count: int = Field(default=0, ge=0)
 
+    # Alerting
+    alert_webhook_url: Optional[str] = None
+    alert_smtp_host: Optional[str] = None
+    alert_smtp_port: int = Field(default=587, ge=1, le=65535)
+    alert_smtp_user: Optional[str] = None
+    alert_smtp_password: Optional[str] = None
+    alert_email_from: Optional[str] = None
+    alert_email_to: Optional[str] = None
+    alert_score_drop_threshold: float = Field(default=10.0, ge=0.0)
+
+    # Remediation guardrails (disabled by default)
+    allow_remediation_execution: bool = False
+
     @field_validator("db_backend")
     @classmethod
     def _normalize_backend(cls, value: str) -> str:
@@ -157,6 +170,17 @@ class Settings(BaseModel):
             ),
             "llm_max_retries": _env_int("LLM_MAX_RETRIES", 2),
             "artifact_retention_count": _env_int("ARTIFACT_RETENTION_COUNT", 0),
+            "alert_webhook_url": _env_optional_str("ALERT_WEBHOOK_URL"),
+            "alert_smtp_host": _env_optional_str("ALERT_SMTP_HOST"),
+            "alert_smtp_port": _env_int("ALERT_SMTP_PORT", 587),
+            "alert_smtp_user": _env_optional_str("ALERT_SMTP_USER"),
+            "alert_smtp_password": _env_optional_str("ALERT_SMTP_PASSWORD"),
+            "alert_email_from": _env_optional_str("ALERT_EMAIL_FROM"),
+            "alert_email_to": _env_optional_str("ALERT_EMAIL_TO"),
+            "alert_score_drop_threshold": float(
+                os.environ.get("ALERT_SCORE_DROP_THRESHOLD", "10.0")
+            ),
+            "allow_remediation_execution": _env_bool("ALLOW_REMEDIATION_EXECUTION", False),
         }
 
         for key, val in overrides.items():

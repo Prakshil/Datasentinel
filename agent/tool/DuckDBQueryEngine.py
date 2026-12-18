@@ -185,6 +185,27 @@ class DuckDBQueryEngine:
         """Execute SQL and return results in the same shape as the Snowflake tool."""
         return self._execute(query, goal, return_format, None)
 
+    def execute_remediation_dml(self, sql: str) -> Dict[str, Any]:
+        """Execute an already-validated DML statement and return affected row count.
+
+        This method is NOT exposed as an LLM tool; it is intended solely for
+        the human-approved ``RemediationManager``.
+        """
+        try:
+            with self._get_connection() as connection:
+                cursor = connection.execute(sql)
+                rows_affected = 0
+                if cursor.description is not None:
+                    row = cursor.fetchone()
+                    if row and isinstance(row[0], int):
+                        rows_affected = int(row[0])
+                elif cursor.rowcount is not None and cursor.rowcount >= 0:
+                    rows_affected = int(cursor.rowcount)
+            return {"success": True, "rows_affected": rows_affected}
+        except Exception as exc:  # noqa: BLE001
+            self.logger.error("DuckDB remediation DML failed: %s", exc)
+            return {"success": False, "rows_affected": 0, "error": str(exc)}
+
     def _execute(
         self,
         query: str,

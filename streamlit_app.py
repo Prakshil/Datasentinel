@@ -20,6 +20,8 @@ from agent.config import Settings
 from agent.history import QualityHistoryStore
 from agent.html_sanitizer import sanitize_report_html
 from agent.Orchestrator import Orchestrator
+from agent.remediation import RemediationManager, RemediationProposal
+from agent.tool.QueryEngineFactory import get_query_engine
 
 _APP_SETTINGS = Settings.from_env(load_env=False)
 DEFAULT_REPORTS_DIR = _APP_SETTINGS.reports_dir
@@ -463,6 +465,80 @@ def render_quality_trends(runs: list[Dict[str, Any]]) -> None:
         )
 
 
+def render_remediation_panel(
+    settings: Optional[Settings] = None,
+    query_engine: Any = None,
+    history_store: Optional[QualityHistoryStore] = None,
+) -> None:
+    """Render guarded SQL remediation preview and human-approval controls."""
+    active_settings = settings or Settings.from_env(load_env=False)
+    st.markdown("### 🛠️ Guarded SQL Remediation")
+    if not active_settings.allow_remediation_execution:
+        st.info(
+            "Remediation execution is disabled by default "
+            "(set `ALLOW_REMEDIATION_EXECUTION=true` to enable execution after preview)."
+        )
+
+    proposal_id = st.text_input("Proposal ID", value="manual-remediation", key="rem_prop_id")
+    target_table = st.text_input(
+        "Target Table",
+        value=active_settings.target_table or "RIDEBOOKING",
+        key="rem_target_table",
+    )
+    preview_sql = st.text_area("Preview SQL (read-only SELECT)", value="", key="rem_preview_sql")
+    remediation_sql = st.text_area("Remediation DML (UPDATE/DELETE/INSERT)", value="", key="rem_sql")
+
+    if not all(
+        isinstance(val, str)
+        for val in (proposal_id, target_table, preview_sql, remediation_sql)
+    ):
+        return
+    if not preview_sql.strip() or not remediation_sql.strip():
+        return
+
+    proposal = RemediationProposal(
+        proposal_id=proposal_id.strip() or "manual-remediation",
+        title=f"Remediation on {target_table}",
+        target_table=target_table.strip() or "RIDEBOOKING",
+        preview_sql=preview_sql,
+        remediation_sql=remediation_sql,
+    )
+    engine = query_engine or get_query_engine(active_settings.db_backend)
+    store = history_store or QualityHistoryStore(active_settings.history_db_path)
+    manager = RemediationManager(engine, active_settings, history_store=store)
+
+    if st.button("👁️ Preview Impact", key="rem_preview_btn"):
+        try:
+            preview = manager.preview_impact(proposal)
+            if preview["success"]:
+                st.info(
+                    f"Rows matched: {preview['row_count']} | "
+                    f"Confirmation Token: `{preview['confirmation_token']}`"
+                )
+                if preview["sample_rows"] and hasattr(st, "dataframe"):
+                    st.dataframe(preview["sample_rows"])
+            else:
+                st.error(f"Preview failed: {preview['error']}")
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Invalid SQL: {exc}")
+
+    approved_by = st.text_input("Approved By (email or handle)", value="", key="rem_approved_by")
+    confirmation_token = st.text_input("Confirmation Token", value="", key="rem_token")
+    if st.button("⚠️ Apply Approved Remediation", key="rem_apply_btn"):
+        try:
+            outcome = manager.apply_remediation(
+                proposal,
+                approved_by=approved_by,
+                confirmation_token=confirmation_token,
+            )
+            if outcome["success"]:
+                st.success(f"Applied remediation ({outcome['rows_affected']} rows affected).")
+            else:
+                st.error(f"Remediation failed: {outcome['error']}")
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Remediation blocked: {exc}")
+
+
 def list_saved_runs(reports_dir: Path | str) -> list[Dict[str, Any]]:
     """Return saved workflow run summaries sorted newest-first."""
     root = Path(reports_dir)
@@ -806,6 +882,10 @@ def main():
                     render_quality_trends(history_runs)
         except Exception:
             pass
+
+    if hasattr(st, "expander") and hasattr(st, "text_input"):
+        with st.expander("🛠️ Guarded SQL Remediation", expanded=False):
+            render_remediation_panel()
 
     # Footer
     st.markdown("---")
