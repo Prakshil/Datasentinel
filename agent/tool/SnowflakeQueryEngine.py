@@ -196,8 +196,8 @@ class SnowflakeQueryEngine:
         
         Args:
             query (str): SQL query to execute
-            goal (str, optional): Description of what the query is trying to achieve
-            return_format (str, optional): Format for returned data ('dict', 'dataframe', 'list')
+            goal (str): Description of what the query is trying to achieve
+            return_format (str): Format for returned data ('dict', 'dataframe', 'list')
             
         Returns:
             Dict[str, Any]: Query execution results with metadata
@@ -295,7 +295,7 @@ class SnowflakeQueryEngine:
             ORDER BY ORDINAL_POSITION
             """
             
-            result = self.execute_query(info_query, f"Get table information for {table_ref}")
+            result = self.execute_query(info_query, f"Get table information for {table_ref}", "dict")
             
             if result["success"]:
                 return {
@@ -352,7 +352,7 @@ class SnowflakeQueryEngine:
             
             query += " ORDER BY TABLE_SCHEMA, TABLE_NAME"
             
-            result = self.execute_query(query, f"List tables in {schema or 'current schema'}")
+            result = self.execute_query(query, f"List tables in {schema or 'current schema'}", "dict")
             
             if result["success"]:
                 return {

@@ -1,6 +1,7 @@
 import os
 import json
 from agent.tool.SnowflakeDataProfilingToolFactory import SnowflakeDataProfilingToolFactory
+from agent.tool.QueryEngineFactory import get_backend_label
 from autogen_agentchat.agents import AssistantAgent
 from agent.model.ModelFactory import ModelFactory
 from pydantic import BaseModel
@@ -54,23 +55,26 @@ class DataProfilingAgent:
             description="Data Profiling Agent for analyzing data quality and generating reports",
             system_message=system_message or self._system_message(),
             model_client_stream=False,  # Disable streaming for structured output
-            reflect_on_tool_use=False,  # Disabled to prevent multiple JSON outputs with structured output
+            # Reflect on tool results so the final reply is a DataProfilingReport,
+            # not a ToolCallSummaryMessage.
+            reflect_on_tool_use=True,
             output_content_type=DataProfilingReport
         )
     
     def _system_message(self) -> str:
         """Return the default agent description/system prompt."""
         schema_info = json.dumps(self.schema, indent=2) if self.schema else "No schema available"
-        
+        backend_label = get_backend_label()
+
         return f"""{{
-                "role": "You are the Data Profiling Agent. Given a profiling goal, determine the appropriate Snowflake SQL query and use the profiling tool to analyze data quality and structure.",
+                "role": "You are the Data Profiling Agent. Given a profiling goal, determine the appropriate {backend_label} SQL query and use the profiling tool to analyze data quality and structure.",
 
                 "database_schema": {schema_info},
 
                 "capabilities": {{
                     "tools": ["profile_data"],
                     "actions": [
-                        "Identify and construct Snowflake SQL for profiling",
+                        "Identify and construct SQL for the configured database for profiling",
                         "Run profiling to generate HTML and JSON reports",
                         "Analyze nulls, distributions, correlations, and duplicates",
                         "Summarize key data quality insights"
@@ -94,7 +98,7 @@ class DataProfilingAgent:
 
                 "constraints": [
                     "Profile up to 100,000 rows per run",
-                    "Use valid Snowflake SQL and schema columns only",
+                    "Use valid SQL for the configured database and schema columns only",
                     "Return output strictly in JSON format matching DataProfilingReport",
                     "Do not output extra text or explanations"
                 ],

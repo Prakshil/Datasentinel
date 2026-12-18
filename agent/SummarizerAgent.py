@@ -72,7 +72,8 @@ class SummarizerAgent:
 
             "termination_condition": "Summarize findings once, produce a complete DataQualityAgentReport, and terminate execution."
             })}""",
-            reflect_on_tool_use=False,  # Disabled to prevent JSON parsing issues with structured output
+            # Read the profiling report tool result, then emit DataQualityAgentReport.
+            reflect_on_tool_use=True,
             model_client_stream=False,  # Disable streaming for structured output
             output_content_type=DataQualityAgentReport
         )

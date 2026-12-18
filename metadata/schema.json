@@ -88,14 +88,14 @@
       "name": "BOOKING_VALUE",
       "type": "DECIMAL",
       "description": "Total fare amount for the ride",
-      "note": "May contain string 'null' values - use TRY_CAST for numeric operations"
+      "note": "May contain string 'null' values - use CAST(NULLIF(column, 'null') AS DECIMAL(10,2)) for numeric operations"
     },
     {
       "name": "RIDE_DISTANCE",
       "type": "DECIMAL",
       "description": "Distance covered during the ride (in km)",
       "unit": "km",
-      "note": "May contain string 'null' values - use TRY_CAST for numeric operations"
+      "note": "May contain string 'null' values - use CAST(NULLIF(column, 'null') AS DECIMAL(10,2)) for numeric operations"
     },
     {
       "name": "DRIVER_RATINGS",
@@ -117,12 +117,12 @@
   ],
   "data_quality_notes": [
     "Some numeric columns (BOOKING_VALUE, RIDE_DISTANCE) may contain string 'null' values instead of SQL NULL",
-    "Use TRY_CAST() function when performing numeric operations on potentially null columns",
-    "Example: TRY_CAST(BOOKING_VALUE AS DECIMAL(10,2))"
+    "Use CAST(NULLIF(column, 'null') AS DECIMAL(10,2)) for numeric operations on potentially null columns",
+    "Quote identifiers exactly as listed in this schema, especially uppercase and mixed-case names"
   ],
   "common_queries": {
-    "daily_aggregation": "SELECT DATE, COUNT(*) as total_bookings, AVG(TRY_CAST(BOOKING_VALUE AS DECIMAL(10,2))) as avg_booking_value FROM RIDEBOOKING GROUP BY DATE",
-    "vehicle_type_analysis": "SELECT VEHICLE_TYPE, COUNT(*) as bookings, AVG(TRY_CAST(RIDE_DISTANCE AS DECIMAL(10,2))) as avg_distance FROM RIDEBOOKING GROUP BY VEHICLE_TYPE",
-    "cancellation_analysis": "SELECT BOOKING_STATUS, COUNT(*) as count FROM RIDEBOOKING WHERE BOOKING_STATUS LIKE '%Cancel%' GROUP BY BOOKING_STATUS"
+    "daily_aggregation": "SELECT \"DATE\", COUNT(*) AS total_bookings, AVG(CAST(NULLIF(\"BOOKING_VALUE\", 'null') AS DECIMAL(10,2))) AS avg_booking_value FROM \"RIDEBOOKING\" GROUP BY \"DATE\"",
+    "vehicle_type_analysis": "SELECT \"VEHICLE_TYPE\", COUNT(*) AS bookings, AVG(CAST(NULLIF(\"RIDE_DISTANCE\", 'null') AS DECIMAL(10,2))) AS avg_distance FROM \"RIDEBOOKING\" GROUP BY \"VEHICLE_TYPE\"",
+    "cancellation_analysis": "SELECT \"Booking Status\", COUNT(*) AS count FROM \"RIDEBOOKING\" WHERE \"Booking Status\" LIKE '%Cancel%' GROUP BY \"Booking Status\""
   }
 }

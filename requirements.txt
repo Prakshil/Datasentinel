@@ -1,18 +1,26 @@
 # DataSentinel - Data Quality and Profiling Platform
-# Core dependencies for AutoGen multi-agent system with Snowflake integration
+# Core dependencies for AutoGen multi-agent system with pluggable SQL backends
 
 # AutoGen Framework - Multi-agent orchestration
 autogen-core==0.7.5
 autogen-agentchat==0.7.5
 autogen-ext[openai]==0.7.5
 
-# Snowflake Database Integration
+# Snowflake Database Integration (used when DB_BACKEND=snowflake)
 snowflake-connector-python==3.18.0
 snowflake-sqlalchemy==1.7.7
+
+# Local DuckDB backend (default; no credentials required)
+duckdb>=1.1,<2
+
+# PostgreSQL backend (used when DB_BACKEND=postgres)
+psycopg[binary]==3.3.10
 
 # Data Analysis and Profiling
 pandas==2.3.3
 ydata-profiling==4.17.0
+# ydata-profiling imports pkg_resources, which setuptools 81+ no longer ships
+setuptools<81
 
 # Web Interface
 # streamlit==1.39.0 pins Pillow<11 which conflicts with autogen-core>=11.0.0

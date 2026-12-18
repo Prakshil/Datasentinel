@@ -142,6 +142,7 @@ class StreamlitOrchestrator(Orchestrator):
             "profiling_results": None,
             "analysis": None,
             "report": None,
+            "phase_status": {phase: "pending" for phase in self.PHASES},
             "success": False
         }
         
@@ -154,6 +155,7 @@ class StreamlitOrchestrator(Orchestrator):
             plan = await self._run_planning_phase_logged(goal)
             results["plan"] = plan
             
+            results["phase_status"]["planning"] = self._output_status(plan)
             if plan:
                 self.logger.update_phase_status(
                     "Phase 1: Planning", 
@@ -167,7 +169,9 @@ class StreamlitOrchestrator(Orchestrator):
             else:
                 self.logger.update_phase_status("Phase 1: Planning", "error")
                 self.logger.log("Phase 1 failed - Could not create execution plan", "error")
-                results["error"] = "Planning failed"
+                for phase in self.PHASES[1:]:
+                    results["phase_status"][phase] = "skipped"
+                results["error"] = "Workflow failed in phase(s): planning"
                 return results
             
             # Phase 2: Investigation & Profiling
@@ -179,23 +183,28 @@ class StreamlitOrchestrator(Orchestrator):
             
             investigation_count = len(investigation_results) if investigation_results else 0
             profiling_count = len(profiling_results) if profiling_results else 0
-            
-            self.logger.update_phase_status(
-                "Phase 2: Investigation",
-                "complete",
-                {
-                    "investigation_tasks": investigation_count,
-                    "profiling_tasks": profiling_count
-                }
+            results["phase_status"]["investigation"] = self._investigation_status(
+                plan, investigation_results, profiling_results
             )
-            self.logger.log(f"Phase 2 complete - Executed {investigation_count} queries and generated {profiling_count} profiles", "success")
+
+            details = {
+                "investigation_tasks": investigation_count,
+                "profiling_tasks": profiling_count
+            }
+            if results["phase_status"]["investigation"] == "success":
+                self.logger.update_phase_status("Phase 2: Investigation", "complete", details)
+                self.logger.log(f"Phase 2 complete - Executed {investigation_count} queries and generated {profiling_count} profiles", "success")
+            else:
+                self.logger.update_phase_status("Phase 2: Investigation", "error", details)
+                self.logger.log("Phase 2 failed - Expected investigation results are missing", "error")
             
             # Phase 3: Analysis & Summarization
             self.logger.log("Phase 3: Analyzing findings and identifying issues", "info")
             self.logger.update_phase_status("Phase 3: Analysis", "running")
             analysis = await self._run_analysis_phase_logged(goal, plan, investigation_results, profiling_results)
             results["analysis"] = analysis
-            
+            results["phase_status"]["analysis"] = self._output_status(analysis)
+
             if analysis:
                 self.logger.update_phase_status(
                     "Phase 3: Analysis",
@@ -215,7 +224,8 @@ class StreamlitOrchestrator(Orchestrator):
             self.logger.update_phase_status("Phase 4: Reporting", "running")
             report = await self._run_reporting_phase_logged(goal, plan, investigation_results, profiling_results, analysis)
             results["report"] = report
-            
+            results["phase_status"]["reporting"] = self._output_status(report)
+
             if report:
                 self.logger.update_phase_status("Phase 4: Reporting", "complete")
                 self.logger.log("Phase 4 complete - Report generated successfully", "success")
@@ -223,17 +233,26 @@ class StreamlitOrchestrator(Orchestrator):
                 self.logger.update_phase_status("Phase 4: Reporting", "error")
                 self.logger.log("Phase 4 failed - Could not generate report", "error")
             
-            results["success"] = True
-            self.logger.log("Analysis completed successfully!", "success")
-            
-            # Save results to file
+            results["success"] = self._workflow_success(results["phase_status"])
+            if results["success"]:
+                self.logger.log("Analysis completed successfully!", "success")
+            else:
+                results["error"] = "Workflow failed in phase(s): " + ", ".join(
+                    self._failed_phases(results["phase_status"])
+                )
+                self.logger.log(results["error"], "error")
+
+            # Save successful and failed runs alike so the outcome is auditable.
             self._save_results(results)
-            
+
             return results
-            
+
         except Exception as e:
             self.logger.log(f"Error: {str(e)}", "error")
             results["error"] = str(e)
+            for phase, status in results["phase_status"].items():
+                if status != "success":
+                    results["phase_status"][phase] = "failed"
             import traceback
             results["traceback"] = traceback.format_exc()
             return results
@@ -462,8 +481,12 @@ def main():
                 results = asyncio.run(run_workflow_async(goal, st.session_state.logger))
                 st.session_state.results = results
                 
-                # Show completion
-                status.update(label="✅ Analysis complete!", state="complete", expanded=True)
+                # Show the real outcome: a workflow that completed without raising
+                # may still have failed one of its phases.
+                if results.get("success"):
+                    status.update(label="✅ Analysis complete!", state="complete", expanded=True)
+                else:
+                    status.update(label="❌ Analysis failed", state="error", expanded=True)
             
             except Exception as e:
                 status.update(label="❌ Analysis failed", state="error", expanded=True)

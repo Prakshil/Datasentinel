@@ -12,7 +12,7 @@ The orchestrator uses AutoGen's team framework to coordinate agent interactions.
 """
 
 import asyncio
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Sequence
 from pathlib import Path
 import json
 
@@ -26,6 +26,20 @@ from agent.DataAgent import DataAgent, DataAgentReport
 from agent.DataProfilingAgent import DataProfilingAgent, DataProfilingReport
 from agent.SummarizerAgent import SummarizerAgent, DataQualityAgentReport
 from agent.ReportAgent import ReportAgent, ReportResponse
+
+
+def extract_structured_output(messages: Sequence[Any], content_type: type) -> Optional[Any]:
+    """Return the latest structured message content matching ``content_type``.
+
+    Tool-using agents may finish with a ``ToolCallSummaryMessage`` or plain text
+    when reflection is disabled, so callers must not assume every final message
+    contains structured output. Missing output is reported as ``None`` instead
+    of being mistaken for a successful phase.
+    """
+    for message in reversed(messages):
+        if isinstance(message, StructuredMessage) and isinstance(message.content, content_type):
+            return message.content
+    return None
 
 
 class Orchestrator:
@@ -46,7 +60,9 @@ class Orchestrator:
         report_agent: Agent for generating reports
         reports_dir: Directory for storing generated reports
     """
-    
+
+    PHASES = ("planning", "investigation", "analysis", "reporting")
+
     def __init__(
         self,
         reports_dir: str = "ge_reports",
@@ -67,16 +83,60 @@ class Orchestrator:
         self.max_rounds = max_rounds
         self.enable_console_output = enable_console_output
         
-        # Initialize all agents
+        # Initialize the agents that run sequentially. Investigation agents are
+        # created per task below because AssistantAgent is not coroutine-safe.
         print("🔧 Initializing agents...")
         self.planner_agent = PlannerAgent().get_agent()
-        self.data_agent = DataAgent().get_agent()
-        self.profiling_agent = DataProfilingAgent(reports_dir=reports_dir).get_agent()
         self.summarizer_agent = SummarizerAgent().get_agent()
         self.report_agent = ReportAgent().get_agent()
-        
+
         print("✅ All agents initialized successfully")
-    
+
+    def _create_data_agent(self):
+        """Create a fresh data agent for one investigation task."""
+        return DataAgent().get_agent()
+
+    def _create_profiling_agent(self):
+        """Create a fresh profiling agent for one profiling task."""
+        return DataProfilingAgent(reports_dir=str(self.reports_dir)).get_agent()
+
+    @staticmethod
+    def _output_status(output: Any) -> str:
+        """A phase only succeeds when it produced a usable output."""
+        return "success" if output else "failed"
+
+    @classmethod
+    def _investigation_status(
+        cls,
+        plan: Optional[DataQualityPlan],
+        investigation_results: Optional[list],
+        profiling_results: Optional[list],
+    ) -> str:
+        """Check each expected category of investigation work independently."""
+        if not plan:
+            return "failed"
+
+        has_query_tasks = bool(plan.query_tasks)
+        has_profiling_tasks = bool(plan.profiling_tasks)
+        if not has_query_tasks and not has_profiling_tasks:
+            return "failed"
+
+        query_ok = not has_query_tasks or bool(investigation_results)
+        profiling_ok = not has_profiling_tasks or bool(profiling_results)
+        return "success" if query_ok and profiling_ok else "failed"
+
+    @classmethod
+    def _workflow_success(cls, phase_status: Dict[str, str]) -> bool:
+        return all(phase_status.get(phase) == "success" for phase in cls.PHASES)
+
+    @classmethod
+    def _failed_phases(cls, phase_status: Dict[str, str]) -> list[str]:
+        return [
+            phase
+            for phase in cls.PHASES
+            if phase_status.get(phase) != "success"
+        ]
+
     async def run_analysis(self, goal: str) -> Dict[str, Any]:
         """
         Run complete data quality analysis workflow.
@@ -106,54 +166,69 @@ class Orchestrator:
             "profiling_results": None,
             "analysis": None,
             "report": None,
-            "success": False
+            "phase_status": {phase: "pending" for phase in self.PHASES},
+            "success": False,
         }
-        
+
         try:
             print(f"\n{'='*80}")
             print(f"🎯 Starting Data Quality Analysis")
             print(f"{'='*80}")
             print(f"Goal: {goal}\n")
-            
+
             # Phase 1: Planning
             print("📋 Phase 1: Creating Execution Plan...")
             plan = await self._run_planning_phase(goal)
             results["plan"] = plan
-            
+            results["phase_status"]["planning"] = self._output_status(plan)
+
             # Phase 2: Investigation & Profiling
             print("\n🔍 Phase 2: Executing Investigation and Profiling...")
             investigation_results, profiling_results = await self._run_investigation_phase(plan)
             results["investigation_results"] = investigation_results
             results["profiling_results"] = profiling_results
-            
+            results["phase_status"]["investigation"] = self._investigation_status(
+                plan, investigation_results, profiling_results
+            )
+
             # Phase 3: Analysis & Summarization
             print("\n📊 Phase 3: Analyzing and Summarizing Findings...")
             analysis = await self._run_analysis_phase(
                 goal, plan, investigation_results, profiling_results
             )
             results["analysis"] = analysis
-            
+            results["phase_status"]["analysis"] = self._output_status(analysis)
+
             # Phase 4: Report Generation
             print("\n📄 Phase 4: Generating Final Report...")
             report = await self._run_reporting_phase(
                 goal, plan, investigation_results, profiling_results, analysis
             )
             results["report"] = report
-            
-            results["success"] = True
-            
-            print(f"\n{'='*80}")
-            print("✅ Data Quality Analysis Complete!")
-            print(f"{'='*80}\n")
-            
-            # Save results to file
+            results["phase_status"]["reporting"] = self._output_status(report)
+
+            results["success"] = self._workflow_success(results["phase_status"])
+            if results["success"]:
+                print(f"\n{'='*80}")
+                print("✅ Data Quality Analysis Complete!")
+                print(f"{'='*80}\n")
+            else:
+                results["error"] = "Workflow failed in phase(s): " + ", ".join(
+                    self._failed_phases(results["phase_status"])
+                )
+                print(f"\n⚠️ {results['error']}")
+
+            # Save successful and failed runs alike so the outcome is auditable.
             self._save_results(results)
-            
+
             return results
-            
+
         except Exception as e:
             print(f"\n❌ Error during analysis: {str(e)}")
             results["error"] = str(e)
+            for phase, status in results["phase_status"].items():
+                if status != "success":
+                    results["phase_status"][phase] = "failed"
             import traceback
             results["traceback"] = traceback.format_exc()
             return results
@@ -171,28 +246,27 @@ class Orchestrator:
         try:
             
             # Create a single-agent team for planning
-            termination = MaxMessageTermination(max_messages=3)
+            termination = MaxMessageTermination(max_messages=self.max_rounds)
             team = RoundRobinGroupChat(
                 [self.planner_agent],
                 termination_condition=termination,
                 custom_message_types=[StructuredMessage[DataQualityPlan]]
             )
-            
+
             # Run planning
             task = f"Create a comprehensive execution plan for this data quality goal: {goal}"
-            
+
             if self.enable_console_output:
                 result = await Console(team.run_stream(task=task))
             else:
                 result = await team.run(task=task)
-            
-            # Extract the plan from the last message
-            for message in reversed(result.messages):
-                if hasattr(message, 'content') and isinstance(message.content, DataQualityPlan):
-                    print(f"✅ Plan created: {len(message.content.query_tasks)} query tasks, "
-                          f"{len(message.content.profiling_tasks)} profiling tasks")
-                    return message.content
-            
+
+            plan = extract_structured_output(result.messages, DataQualityPlan)
+            if plan:
+                print(f"✅ Plan created: {len(plan.query_tasks)} query tasks, "
+                      f"{len(plan.profiling_tasks)} profiling tasks")
+                return plan
+
             print("⚠️ Warning: Could not extract plan from planner response")
             return None
             
@@ -229,25 +303,26 @@ class Orchestrator:
                                 Goal: {query_task.goal}
                                 """
                 
-                # Run DataAgent for this task
-                termination = MaxMessageTermination(max_messages=5)
+                # Each concurrent task needs its own agent: AssistantAgent is
+                # not coroutine-safe and cannot be shared across gather() calls.
+                agent = self._create_data_agent()
+                termination = MaxMessageTermination(max_messages=self.max_rounds)
                 team = RoundRobinGroupChat(
-                    [self.data_agent],
+                    [agent],
                     termination_condition=termination,
                     custom_message_types=[StructuredMessage[DataAgentReport]]
                 )
-                
+
                 if self.enable_console_output:
                     result = await Console(team.run_stream(task=query_task_str))
                 else:
                     result = await team.run(task=query_task_str)
-                
-                # Extract and return result
-                for message in reversed(result.messages):
-                    if hasattr(message, 'content') and isinstance(message.content, DataAgentReport):
-                        print(f"    ✅ Completed query task: {query_task.goal}")
-                        return message.content
-                
+
+                report = extract_structured_output(result.messages, DataAgentReport)
+                if report:
+                    print(f"    ✅ Completed query task: {query_task.goal}")
+                    return report
+
                 print(f"    ⚠️ No result for query task: {query_task.goal}")
                 return None
             
@@ -260,25 +335,25 @@ class Orchestrator:
                                     Goal: {profiling_task.goal}
                                     """
                 
-                # Run DataProfilingAgent for this task
-                termination = MaxMessageTermination(max_messages=5)
+                # Each concurrent task needs its own agent for the same reason.
+                agent = self._create_profiling_agent()
+                termination = MaxMessageTermination(max_messages=self.max_rounds)
                 team = RoundRobinGroupChat(
-                    [self.profiling_agent],
+                    [agent],
                     termination_condition=termination,
                     custom_message_types=[StructuredMessage[DataProfilingReport]]
                 )
-                
+
                 if self.enable_console_output:
                     result = await Console(team.run_stream(task=profiling_task_str))
                 else:
                     result = await team.run(task=profiling_task_str)
-                
-                # Extract and return result
-                for message in reversed(result.messages):
-                    if hasattr(message, 'content') and isinstance(message.content, DataProfilingReport):
-                        print(f"    ✅ Completed profiling task: {profiling_task.goal}")
-                        return message.content
-                
+
+                report = extract_structured_output(result.messages, DataProfilingReport)
+                if report:
+                    print(f"    ✅ Completed profiling task: {profiling_task.goal}")
+                    return report
+
                 print(f"    ⚠️ No result for profiling task: {profiling_task.goal}")
                 return None
             
@@ -346,25 +421,24 @@ class Orchestrator:
             task = self._create_analysis_task(goal, plan, investigation_results, profiling_results)
             
             # Create single-agent team for summarization
-            termination = MaxMessageTermination(max_messages=5)
+            termination = MaxMessageTermination(max_messages=self.max_rounds)
             team = RoundRobinGroupChat(
                 [self.summarizer_agent],
                 termination_condition=termination,
                 custom_message_types=[StructuredMessage[DataQualityAgentReport]]
             )
-            
+
             # Run analysis
             if self.enable_console_output:
                 result = await Console(team.run_stream(task=task))
             else:
                 result = await team.run(task=task)
-            
-            # Extract analysis
-            for message in reversed(result.messages):
-                if hasattr(message, 'content') and isinstance(message.content, DataQualityAgentReport):
-                    print(f"✅ Analysis completed: {len(message.content.issues)} issues identified")
-                    return message.content
-            
+
+            analysis = extract_structured_output(result.messages, DataQualityAgentReport)
+            if analysis:
+                print(f"✅ Analysis completed: {len(analysis.issues)} issues identified")
+                return analysis
+
             print("⚠️ Warning: Could not extract analysis from summarizer response")
             return None
             
@@ -397,30 +471,30 @@ class Orchestrator:
             # Create task with all context
             task = self._create_reporting_task(goal, plan, investigation_results, profiling_results, analysis)
             
-            # Create single-agent team for reporting
-            termination = MaxMessageTermination(max_messages=3)
+            # Stop on the completion phrase, but never exceed the configured round limit.
+            termination = (
+                MaxMessageTermination(max_messages=self.max_rounds)
+                | TextMentionTermination("REPORT_COMPLETE")
+            )
             team = RoundRobinGroupChat(
                 [self.report_agent],
                 termination_condition=termination,
                 custom_message_types=[StructuredMessage[ReportResponse]]
             )
-            
+
             # Run reporting
             if self.enable_console_output:
                 result = await Console(team.run_stream(task=task))
             else:
                 result = await team.run(task=task)
-            
+
             # Extract report
-            for message in reversed(result.messages):
-                if hasattr(message, 'content') and isinstance(message.content, ReportResponse):
-                    html_report = message.content.html
-                    if html_report:
-                        # Save HTML report to file
-                        report_path = self._save_html_report(html_report, goal)
-                        print(f"✅ Report generated and saved to: {report_path}")
-                        return html_report
-            
+            response = extract_structured_output(result.messages, ReportResponse)
+            if response and response.html:
+                report_path = self._save_html_report(response.html, goal)
+                print(f"✅ Report generated and saved to: {report_path}")
+                return response.html
+
             print("⚠️ Warning: Could not extract report from report agent response")
             return None
             
@@ -557,7 +631,8 @@ class Orchestrator:
         json_results = {
             "goal": results["goal"],
             "timestamp": timestamp,
-            "success": results["success"]
+            "success": results["success"],
+            "phase_status": results.get("phase_status", {}),
         }
         
         if results.get("plan"):

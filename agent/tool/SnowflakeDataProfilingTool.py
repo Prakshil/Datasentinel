@@ -1,27 +1,20 @@
 """
-Snowflake Data Profiling Tool for AutoGen Agents
+Data Profiling Tool for AutoGen Agents
 
-This module provides a SnowflakeDataProfilingTool class that integrates ydata-profiling
-with Snowflake databases to enable automated, comprehensive data profiling and quality reporting.
+This module provides the SnowflakeDataProfilingTool class (name kept for
+compatibility) that integrates ydata-profiling with the backend selected by
+``DB_BACKEND``: DuckDB by default, PostgreSQL with ``DB_BACKEND=postgres``, or
+Snowflake with ``DB_BACKEND=snowflake``.
 
 Features:
-- Connects to Snowflake using existing connection parameters
-- Creates data batches from SQL queries
-- Automatically profiles datasets using ydata-profiling
+- Connects through QueryEngineFactory using the configured backend
+- Executes SQL queries and profiles the returned dataframe
 - Generates comprehensive, interactive HTML reports with visualizations
 - Generates detailed JSON reports with statistics
 - Provides extensive data quality metrics, correlations, and insights
 
-Environment Variables Required:
-- SNOWFLAKE_ACCOUNT: Snowflake account identifier (required)
-- SNOWFLAKE_USER: Username for authentication (required)
-- SNOWFLAKE_PASSWORD: Password or PAT token for authentication (required)
-
-Optional Parameters:
-- SNOWFLAKE_WAREHOUSE: Warehouse name
-- SNOWFLAKE_DATABASE: Database name
-- SNOWFLAKE_SCHEMA: Schema name
-- SNOWFLAKE_ROLE: Role name
+Required environment variables depend on the selected backend. See
+``.env.template`` for DuckDB, PostgreSQL, and Snowflake settings.
 
 """
 
@@ -41,23 +34,19 @@ matplotlib.use('Agg')  # Use non-GUI backend
 
 from ydata_profiling import ProfileReport
 
-try:
-    from tool.SnowflakeQueryEngine import SnowflakeQueryEngine
-except ImportError:
-    # Try relative import if absolute doesn't work
-    from .SnowflakeQueryEngine import SnowflakeQueryEngine
+from agent.tool.QueryEngineFactory import get_query_engine
 
 
 class SnowflakeDataProfilingTool:
     """
-    A tool for profiling Snowflake data using ydata-profiling.
-    
-    This class handles connecting to Snowflake, executing queries, profiling data,
+    A tool for profiling data from the configured SQL backend using ydata-profiling.
+
+    This class handles connecting to the selected database, executing queries, profiling data,
     and generating comprehensive, interactive HTML and JSON reports with extensive
     data quality metrics, correlations, and visualizations.
     
     Attributes:
-        query_engine (SnowflakeQueryEngine): Snowflake query execution engine
+        query_engine: Query engine selected by QueryEngineFactory
         reports_dir (Path): Directory for storing generated reports
     """
     
@@ -70,8 +59,8 @@ class SnowflakeDataProfilingTool:
         """
         load_dotenv()
         
-        # Initialize Snowflake query engine
-        self.query_engine = SnowflakeQueryEngine()
+        # Initialize the configured query engine (DuckDB by default)
+        self.query_engine = get_query_engine()
         
         # Set up logging
         log_level = os.environ.get('LOG_LEVEL', 'ERROR').upper()
@@ -83,7 +72,7 @@ class SnowflakeDataProfilingTool:
         self.reports_dir = Path(reports_dir)
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         
-        self.logger.info(f"SnowflakeDataProfilingTool initialized. Reports will be saved to: {self.reports_dir}")
+        self.logger.info(f"DataProfilingTool initialized. Reports will be saved to: {self.reports_dir}")
     
     def profile_data(
         self,
@@ -95,7 +84,7 @@ class SnowflakeDataProfilingTool:
         minimal_mode: bool
     ) -> Dict[str, Any]:
         """
-        Profile a dataset from a Snowflake query using ydata-profiling.
+        Profile a dataset from a configured-backend query using ydata-profiling.
         
         This method executes the provided SQL query, retrieves the data,
         profiles it using ydata-profiling, and generates comprehensive HTML and/or JSON reports
@@ -265,7 +254,7 @@ class SnowflakeDataProfilingTool:
     
     def test_connection(self) -> Dict[str, Any]:
         """
-        Test the Snowflake connection.
+        Test the configured database connection.
         
         Returns:
             Dict[str, Any]: Connection test results

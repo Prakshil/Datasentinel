@@ -1,5 +1,6 @@
 from agent.SummarizerAgent import DataQualityIssue
 from agent.tool.SnowflakeQueryToolFactory import SnowflakeQueryToolFactory
+from agent.tool.QueryEngineFactory import get_backend_label, get_sql_dialect_rules
 from autogen_agentchat.agents import AssistantAgent
 from agent.model.ModelFactory import ModelFactory
 from pydantic import BaseModel
@@ -47,7 +48,9 @@ class DataAgent:
             description="Data Investigation Agent for identifying data quality issues",
             system_message=system_message or self._system_message(),
             model_client_stream=False,  # Disable streaming for structured output
-            reflect_on_tool_use=False,  # Disabled to prevent JSON parsing issues with structured output
+            # Structured output requires a final model reply after tool calls; otherwise
+            # the agent stops at a ToolCallSummaryMessage and no DataAgentReport is produced.
+            reflect_on_tool_use=True,
             output_content_type=DataAgentReport
         )
     
@@ -55,17 +58,19 @@ class DataAgent:
         # Extract known data quality issues
         quality_notes = self.schema.get('data_quality_notes', [])
         quality_notes_text = "\n    ".join(quality_notes) if quality_notes else "None"
-        
+        backend_label = get_backend_label()
+        dialect_rules = get_sql_dialect_rules()
+
         base_description = f"""{{
-        "role": "You are the Data Investigation Agent. Given a goal, generate and execute Snowflake SQL queries on RIDEBOOKING data to identify data quality issues.",
+        "role": "You are the Data Investigation Agent. Given a goal, generate and execute {backend_label} SQL queries on RIDEBOOKING data to identify data quality issues.",
 
         "schema": {json.dumps(self.schema)},
 
         "capabilities": {{
             "tools": ["list_tables", "table_info", "execute_query"],
             "actions": [
-            "Generate ONE valid Snowflake SQL query per goal",
-            "Execute the query using snowflake_sql",
+            "Generate ONE valid SQL query per goal for the configured database",
+            "Execute the query using the execute_query tool",
             "Analyze query results for data quality issues",
             "Summarize findings with row counts, samples, and observations",
             "Use list_tables and table_info to explore schema as needed"
@@ -74,8 +79,8 @@ class DataAgent:
 
         "query_best_practices": [
             "Always validate data types from schema before casting.",
-            "Use TRY_CAST only for numeric or textual conversions — NEVER for DATE/TIME columns.",
-            "For DATE or TIME columns, use CAST(column AS VARCHAR) or TO_VARCHAR(column) for safe conversion when needed for 'null' or blank checks.",
+            "For text columns that may contain numbers or 'null', follow dialect_specific_rules below.",
+            "For DATE or TIME columns, use CAST(column AS VARCHAR) for safe conversion when needed for 'null' or blank checks.",
             "Ensure each SELECT or UNION branch returns the SAME number of columns with compatible data types.",
             "Avoid complex multi-UNION constructions; if needed, use separate SELECT statements for each check instead.",
             "Use LIMIT for sampling results.",
@@ -83,9 +88,11 @@ class DataAgent:
             "Wrap column names with double quotes if they contain special characters or mixed case."
         ],
 
+        "dialect_specific_rules": {json.dumps(dialect_rules)},
+
         "query_error_handling": [
             "If a multi-UNION approach causes syntax or column mismatch errors, fall back to executing SEPARATE simple queries per check (e.g., completeness, consistency).",
-            "When checking completeness, explicitly convert DATE/TIME columns using CAST/TO_VARCHAR rather than TRY_CAST.",
+            "When checking completeness, explicitly convert DATE/TIME columns using CAST(column AS VARCHAR).",
             "When checking consistency between fields, run one simple SELECT per rule instead of combining multiple checks via UNION."
         ],
 
@@ -108,10 +115,10 @@ class DataAgent:
         ],
 
         "constraints": [
-            "Generate and execute only ONE valid Snowflake SQL query per goal.",
+            "Generate and execute only ONE valid SQL query per goal for the configured database.",
             "If a goal involves multiple conditions, prefer multiple independent SELECTs instead of UNIONs.",
-            "Always verify column data types from schema before using TRY_CAST or CAST.",
-            "Never use TRY_CAST on DATE/TIME columns.",
+            "Always verify column data types from schema before casting.",
+            "Follow dialect_specific_rules for safe numeric casts; never use backend-specific functions that the configured database does not support.",
             "Use only columns defined in the provided schema.",
             "Never output credentials, secrets, or PII.",
             "Always return valid JSON conforming to the DataAgentReport structure."

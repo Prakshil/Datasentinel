@@ -1,4 +1,5 @@
 from agent.tool.SnowflakeDataProfilingTool import SnowflakeDataProfilingTool
+from agent.tool.QueryEngineFactory import get_backend_label
 from autogen_core.tools import FunctionTool
 
 class SnowflakeDataProfilingToolFactory:
@@ -24,8 +25,8 @@ class SnowflakeDataProfilingToolFactory:
         try:
             return FunctionTool(
                 self.profiling_instance.profile_data,
-                description="""Profile a Snowflake dataset using ydata-profiling. 
-                Executes a SQL query, analyzes the data quality, and generates comprehensive 
+                description=f"""Profile a dataset from the configured {get_backend_label()} database using ydata-profiling.
+                Executes a SQL query, analyzes the data quality, and generates comprehensive
                 interactive HTML and JSON reports with statistics, correlations, missing values analysis, 
                 and visualizations. Returns metrics including null counts, data types, distributions, 
                 correlations, and quality scores.""",
