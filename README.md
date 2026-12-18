@@ -39,11 +39,11 @@ These issues had been silently corrupting the data for **weeks** before they wer
 
 | Step | Agent | What It Does |
 |------|-------|--------------|
-| 1 | **PlannerAgent** | Reads your schema and breaks your goal into specific SQL tasks and profiling tasks |
-| 2 | **DataAgent** | Executes targeted Snowflake SQL queries to find null values, duplicates, anomalies |
-| 3 | **DataProfilingAgent** | Runs `ydata-profiling` on query results to generate statistical distributions |
-| 4 | **SummarizerAgent** | Correlates all findings, classifies issues by severity, and writes recommendations |
-| 5 | **ReportAgent** | Produces a professional, browser-viewable HTML report with tabs and KPI metrics |
+| 1 | **PlannerAgent** | Inspects live DB schema (via `INFORMATION_SCHEMA` + optional `metadata/schema.json`) and creates SQL + profiling tasks |
+| 2 | **DataAgent** | Executes targeted SQL queries on DuckDB, PostgreSQL, or Snowflake to find nulls, duplicates, anomalies, or cross-table orphan keys |
+| 3 | **DataProfilingAgent** | Runs `ydata-profiling` on bounded query results to generate statistical distributions |
+| 4 | **SummarizerAgent** | Correlates all findings, classifies issues by severity, scores quality (0–100), and writes recommendations |
+| 5 | **ReportAgent** | Produces a sanitized, browser-viewable HTML report with tabs and KPI metrics |
 
 The result: **in minutes instead of hours**, you get a complete, structured data quality audit — ready to share with your team.
 
@@ -52,13 +52,16 @@ The result: **in minutes instead of hours**, you get a complete, structured data
 ## ✨ Features
 
 - **🧠 Goal-Driven Analysis** — Describe data quality concerns in natural language; agents determine the SQL to run.
+- **🔎 Live Schema Introspection & Multi-Table Support** — Automatically discovers columns from DuckDB/PostgreSQL/Snowflake (`SCHEMA_INTROSPECTION=true`) and optionally scans multiple tables (`MULTI_TABLE_ENABLED=true`) for cross-table referential integrity checks.
 - **⚡ Parallel Execution** — Query tasks and profiling tasks run concurrently via `asyncio.gather` for maximum speed.
 - **📊 Statistical Profiling** — Full `ydata-profiling` reports with histograms, correlation matrices, and missing value heatmaps.
-- **🔍 Structured Findings** — Issues are classified by type (`Missing Values`, `Duplicates`, `Type Mismatch`, etc.) and severity (`Critical`, `High`, `Medium`, `Low`).
-- **📄 HTML Reports** — Auto-generated professional reports with tab navigation linking to detailed profiling outputs.
-- **🌐 Streamlit UI** — A real-time web interface to submit goals, monitor phase progress, and download reports.
-- **🔌 Flexible LLM Backend** — Works with OpenAI, OpenRouter, or local Ollama models via a single `ModelFactory`.
-- **🗄️ Pluggable SQL Backends** — Runs locally out of the box with **DuckDB** (auto-seeded sample `RIDEBOOKING` table), or connects to **PostgreSQL** (`DB_BACKEND=postgres`) or **Snowflake** (`DB_BACKEND=snowflake`).
+- **🔍 Structured Findings & Quality Scoring** — Classifies issues by severity (`Critical`, `High`, `Medium`, `Low`), computes a 0–100 quality score, and persists run trends in DuckDB (`agent/history.py`).
+- **📄 Sanitized HTML Reports & Per-Run Bundles** — Generates XSS-sanitized HTML reports plus per-run bundles under `ge_reports/runs/<run_id>/`.
+- **🌐 Live Async Streamlit UI** — Background thread execution with real-time phase cards, cooperative **Cancel**, historical **Quality Trends**, and a **Guarded Remediation** preview/approval panel.
+- **🔔 Alerting & Scheduled Monitoring** — CLI `--once`, `--schedule-interval-seconds`, and `--alert` flags with Slack/webhook and TLS SMTP notifications (`agent/alerts.py`, `agent/scheduler.py`).
+- **🛡️ Guarded SQL Remediation** — Preview affected rows safely with `SELECT`; DML execution is disabled by default (`ALLOW_REMEDIATION_EXECUTION=false`), requires `approved_by` + `confirmation_token`, blocks `DROP`/`TRUNCATE`/`ALTER`, and records an audit trail.
+- **🩺 Observability & Resilience** — Structured JSON or text logging with `contextvars` (`run_id`/`phase`), per-attempt LLM timeouts, jittered exponential-backoff retries, and run artifact retention pruning.
+- **🔌 Flexible LLM & SQL Backends** — Works with OpenAI, OpenRouter, or local Ollama (`ModelFactory`), and connects to **DuckDB** (default, auto-seeded `RIDEBOOKING`), **PostgreSQL**, or **Snowflake**.
 
 ---
 
@@ -136,44 +139,64 @@ PlannerAgent   ▼  ▼      SummarizerAgent ReportAgent
 ## 📁 Project Structure
 
 ```
-DataSentinel-main/
-├── streamlit_app.py         # 🌐 Streamlit web interface + WorkflowLogger
-├── WorkflowRunner.py        # 🖥️ CLI runner (for terminal use)
-├── requirements.txt         # 📦 Python dependencies
-├── setup.py                 # 🔧 Package setup
+Datasentinel/
+├── streamlit_app.py         # 🌐 Live async Streamlit UI, Trends & Guarded Remediation
+├── WorkflowRunner.py        # 🖥️ CLI & scheduled monitoring runner
+├── pyproject.toml           # ⚙️ Ruff, Mypy, and Pytest tooling configuration
+├── requirements.txt         # 📦 Runtime Python dependencies
+├── requirements-dev.txt     # 🛠️ Dev dependencies (pytest, ruff, mypy, pip-audit)
+├── requirements.lock        # 🔒 Locked dependency snapshot
+├── Dockerfile               # 🐳 Non-root container image definition
+├── .dockerignore            # 🐳 Docker build exclusions
 ├── .env                     # 🔐 Your credentials (not committed)
-├── .env.template            # 📋 Template for required environment variables
-├── run_streamlit.sh         # 🚀 Shell script to launch the app
+├── .env.template            # 📋 Documented environment variable template
+├── run_streamlit.sh         # 🚀 Shell launcher script
+├── setup.py                 # 🔧 Package setup (name="datasentinel")
+├── audit.md                 # 📋 Full codebase audit & remediation tracker
+├── .github/workflows/ci.yml # 🤖 GitHub Actions CI (lint, mypy, pytest, security)
 │
-├── agent/                   # 🤖 All AI agents
-│   ├── Orchestrator.py      # Master coordinator (4-phase workflow)
-│   ├── PlannerAgent.py      # Plans query and profiling tasks
-│   ├── DataAgent.py         # Executes SQL queries on Snowflake
+├── agent/                   # 🤖 Multi-agent pipeline & core services
+│   ├── Orchestrator.py      # Master coordinator (4 sequential/parallel phases)
+│   ├── config.py            # Centralized Pydantic Settings
+│   ├── schema.py            # Live INFORMATION_SCHEMA + static schema merge
+│   ├── observability.py     # JSON/text logging, contextvars, run pruning
+│   ├── resilience.py        # Timeouts, jittered retries, cancellation
+│   ├── history.py           # Quality scoring & DuckDB run/remediation history
+│   ├── alerts.py            # Slack/webhook & SMTP alerting
+│   ├── scheduler.py         # ScheduledMonitor (one-shot & interval loop)
+│   ├── remediation.py       # Guarded human-approved SQL remediation manager
+│   ├── html_sanitizer.py    # XSS sanitization for generated HTML reports
+│   ├── PlannerAgent.py      # Creates SQL & profiling plans
+│   ├── DataAgent.py         # Executes SQL investigations
 │   ├── DataProfilingAgent.py# Runs ydata-profiling on query results
-│   ├── SummarizerAgent.py   # Synthesizes findings and issues
-│   ├── ReportAgent.py       # Generates final HTML report
-│   │
+│   ├── SummarizerAgent.py   # Synthesizes findings and severity-scored issues
+│   ├── ReportAgent.py       # Generates HTML executive report
+│   ├── prompts/             # Versioned schema-aware system prompt builders
 │   ├── model/
-│   │   └── ModelFactory.py  # LLM client factory (OpenAI/OpenRouter/Ollama)
-│   │
+│   │   └── ModelFactory.py  # OpenAI / OpenRouter / Ollama LLM factory
 │   └── tool/
-│       ├── SnowflakeQueryEngine.py          # Core Snowflake connector
-│       ├── SnowflakeQueryToolFactory.py     # Wraps query engine as AutoGen tools
-│       ├── SnowflakeDataProfilingTool.py    # ydata-profiling integration
+│       ├── QueryEngineFactory.py            # Backend router (duckdb/postgres/snowflake)
+│       ├── DuckDBQueryEngine.py             # Local DuckDB connector + sample bootstrap
+│       ├── PostgresQueryEngine.py           # PostgreSQL psycopg 3 connector
+│       ├── SnowflakeQueryEngine.py          # Snowflake connector
+│       ├── SampleRideBookingData.py         # Deterministic 600-row sample dataset
+│       ├── SnowflakeQueryToolFactory.py     # AutoGen SQL tools + JSON sanitization
+│       ├── SnowflakeDataProfilingTool.py    # Bounded ydata-profiling generator
 │       ├── SnowflakeDataProfilingToolFactory.py
-│       ├── ProfilingReportReaderTool.py     # Reads generated JSON reports
+│       ├── ProfilingReportReaderTool.py     # Safe contained JSON report reader
 │       └── ProfilingReportReaderToolFactory.py
 │
 ├── metadata/
-│   └── schema.json          # ❗Table schema + data quality notes (edit this for your data)
+│   └── schema.json          # ❗Optional table metadata + domain quality notes
 │
-├── ge_reports/              # 📊 Output directory for generated reports
-│   ├── *.html               # Final summary reports + ydata-profiling reports
-│   └── *.json               # JSON profiling data + workflow result logs
+├── ge_reports/              # 📊 Runtime report output directory (gitignored)
+│   ├── runs/<run_id>/       # Per-run workflow_results.json + data_quality_report.html
+│   └── *.html / *.json      # Executive, profiling, and workflow artifacts
 │
-└── tests/                   # 🧪 Unit tests
-    ├── agent/
-    └── tool/
+└── tests/                   # 🧪 Comprehensive unit, security & E2E pytest suites
+    ├── agent/               # Agent, config, prompt & ModelFactory tests
+    ├── tool/                # Path containment, SQL injection & safety tests
+    └── test_*.py            # Backend, P0, E2E, observability, multi-table, alerts & remediation tests
 ```
 
 ---
@@ -210,7 +233,11 @@ source .venv/bin/activate
 ### Step 3: Install Dependencies
 
 ```bash
+# Runtime dependencies
 pip install -r requirements.txt
+
+# Optional: developer & CI tooling (pytest, ruff, mypy, pip-audit)
+pip install -r requirements-dev.txt
 ```
 
 > **Note:** The first installation may take a few minutes since `ydata-profiling` and `autogen` bring in large transitive dependencies (NumPy, SciPy, Matplotlib, etc.).
@@ -301,13 +328,28 @@ Open your browser at `http://localhost:8501`. You'll see:
 - `"Analyze cancellation patterns and identify data inconsistencies in booking status fields"`
 - `"Profile the BOOKING_VALUE and RIDE_DISTANCE columns to understand their statistical distributions"`
 
-### Option B: Command Line
+### Option B: Command Line & Scheduled Monitoring
 
 ```bash
-python WorkflowRunner.py
+# Basic single run (uses DuckDB by default)
+python WorkflowRunner.py --goal "Check RIDEBOOKING quality" --backend duckdb --target-table RIDEBOOKING
+
+# Machine-readable JSON summary without verbose AutoGen console logs
+python WorkflowRunner.py --quiet --json-output
+
+# One-shot monitoring cycle with Slack/webhook/email alerting (when configured)
+python WorkflowRunner.py --once --alert --quiet
+
+# Recurring monitor every 15 minutes (900s), optionally capped via --max-iterations
+python WorkflowRunner.py --schedule-interval-seconds 900 --alert --quiet
 ```
 
-This runs the full 4-phase workflow in your terminal with rich console output.
+### Option C: Docker
+
+```bash
+docker build -t datasentinel:latest .
+docker run --rm -p 8501:8501 --env-file .env datasentinel:latest
+```
 
 ---
 
@@ -397,18 +439,49 @@ DataSentinel's `ModelFactory` supports any **OpenAI-compatible API**. The factor
 
 ---
 
-## 🧪 Running Tests
+## 🧪 Running Tests & Quality Checks
+
+The entire automated test suite runs **locally with zero cloud credentials or external databases** (using local DuckDB databases, deterministic fake LLM clients, and mocked HTTP/SMTP/Snowflake transports).
+
+### 1. Run Full Test Suite, Linter & Type-Checker
 
 ```bash
-# Run all tests
-python -m pytest tests/ -v
+# Full automated pytest suite (runs offline cleanly)
+.venv/Scripts/python.exe -m pytest -v          # Windows
+# python -m pytest -v                           # macOS/Linux
 
-# Run only agent tests
-python -m pytest tests/agent/ -v
-
-# Run only tool tests
-python -m pytest tests/tool/ -v
+# Linter & static type checks
+.venv/Scripts/ruff.exe check .
+.venv/Scripts/mypy.exe agent WorkflowRunner.py
 ```
+
+### 2. Run Targeted Feature Suites
+
+```bash
+# Database backends & security guardrails
+python -m pytest tests/test_duckdb_backend.py tests/test_postgres_backend.py tests/test_snowflake_mock_paths.py tests/tool/test_security_and_safety.py -v
+
+# Core orchestrator fixes & 4-phase end-to-end workflow
+python -m pytest tests/test_p0_fixes.py tests/test_e2e_workflow.py tests/test_phase2_architecture.py -v
+
+# Observability, retries, async Streamlit UI & CLI
+python -m pytest tests/test_observability_and_resilience.py tests/test_orchestrator_events_and_cancel.py tests/test_streamlit_async_ui.py tests/test_cli_and_ci.py -v
+
+# Multi-table checks, DuckDB quality history, alerting & guarded remediation
+python -m pytest tests/test_multi_table_checks.py tests/test_history_and_trends.py tests/test_alerts_and_scheduler.py tests/test_remediation.py -v
+```
+
+### 3. Optional Live Integration & End-to-End Smoke Tests
+
+- **Live LLM Smoke Test (OpenRouter / OpenAI / Ollama):** With `.env` configured, run:
+  ```bash
+  python WorkflowRunner.py --backend duckdb --goal "Check missing values and duplicates in RIDEBOOKING" --json-output
+  ```
+  Then inspect generated reports in `ge_reports/runs/<run_id>/`.
+- **Live PostgreSQL Integration Test (opt-in):** Starts skipped by default unless `POSTGRES_INTEGRATION=1` and a PostgreSQL `POSTGRES_DSN` are set:
+  ```bash
+  POSTGRES_INTEGRATION=1 POSTGRES_DSN="postgresql://user:pass@localhost:5432/datasentinel" python -m pytest tests/test_postgres_backend.py -v
+  ```
 
 ---
 
@@ -423,12 +496,13 @@ python -m pytest tests/tool/ -v
 
 ## 🗺️ Roadmap
 
-- [ ] Support for **multiple tables** in a single analysis run (cross-table referential integrity checks)
-- [ ] **Scheduling** — run data quality checks on a cron/Airflow schedule and alert on regressions
-- [ ] **Slack/email notifications** when Critical issues are detected
-- [ ] **Historical trending** — compare data quality scores week-over-week
-- [ ] Support for **BigQuery** and **Databricks** in addition to Snowflake
-- [ ] **Auto-remediation mode** — generate and (with approval) execute fix SQL
+- [x] **Multi-backend support** — Default local **DuckDB**, opt-in **PostgreSQL**, and **Snowflake**
+- [x] **Multiple tables** in a single analysis run (`MULTI_TABLE_ENABLED=true`, cross-table referential integrity checks)
+- [x] **Scheduling** — `--once` and `--schedule-interval-seconds` scheduled monitoring loop (`agent/scheduler.py`)
+- [x] **Slack/webhook & email notifications** when Critical issues, score drops, or failures occur (`agent/alerts.py`)
+- [x] **Historical trending** — 0–100 quality score calculation, DuckDB persistence (`agent/history.py`), and Streamlit trend view
+- [x] **Guarded remediation mode** — Preview impact with read-only `SELECT` and execute approved DML only when explicitly enabled (`ALLOW_REMEDIATION_EXECUTION=true`, `approved_by`, `confirmation_token`, DDL blocked)
+- [ ] Support for **BigQuery** and **Databricks** in addition to DuckDB, PostgreSQL, and Snowflake
 
 ---
 
@@ -462,5 +536,5 @@ This project is licensed under the MIT License.
 ---
 
 <div align="center">
-  <strong>DataSentinel v2.1</strong> &nbsp;·&nbsp; Built with AutoGen &amp; ydata-profiling &nbsp;·&nbsp; ❄️ Snowflake Native
+  <strong>DataSentinel v2.1</strong> &nbsp;·&nbsp; Built with AutoGen &amp; ydata-profiling &nbsp;·&nbsp; DuckDB · PostgreSQL · Snowflake
 </div>

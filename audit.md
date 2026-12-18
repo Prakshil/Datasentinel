@@ -18,7 +18,7 @@ This audit covers the full repository (agents, SQL backends, AutoGen tool factor
 
 ## 1. Overall Verdict
 
-All critical runtime blockers (**C1–C6**), high-severity correctness/design flaws (**H1–H9**), security vulnerabilities (**S1–S3**), test-suite defects, and packaging/CLI drift (**D1, D3–D6**) have been resolved and covered by automated unit and E2E tests (`102 passed, 1 skipped` opt-in live Postgres test). Only two low/medium documentation and workspace tracking items remain open: **D2** (Streamlit UI blocks on `asyncio.run(...)` before rendering phase cards) and **D7** (keeping untracked `SKILL.md` out of commits).
+All critical runtime blockers (**C1–C6**), high-severity correctness/design flaws (**H1–H9**), security vulnerabilities (**S1–S3**), test-suite defects, packaging/CLI drift (**D1–D6**), and Phases 2–5 platform upgrades (config/schema introspection, CI/linting/typechecking, observability/resilience, async Streamlit UI, multi-table checks, DuckDB quality history, alerting, scheduled monitoring, and guarded remediation) are complete and covered by automated unit, security, and E2E tests (`155 passed, 1 skipped` opt-in live Postgres smoke test).
 
 | Category | Original | Fixed | Remaining Open |
 | --- | --- | --- | --- |
@@ -26,10 +26,10 @@ All critical runtime blockers (**C1–C6**), high-severity correctness/design fl
 | Correctness / design flaws | 9 (High) | 9 (H1–H9) | 0 |
 | Security issues | 3 (High) | 3 (S1–S3) | 0 |
 | Test-suite defects | 4 (Med–High) | 4 | 0 (`test_postgres_live_end_to_end_smoke` opt-in) |
-| Docs / config drift | 7 (Medium) | 5 (D1, D3, D4, D5, D6) | 2 (D2 async UI queue, D7 untracked `SKILL.md`) |
+| Docs / config drift | 7 (Medium) | 6 (D1–D6) | 1 (D7 untracked workspace note) |
 
 > [!IMPORTANT]
-> The single most important architectural insight from the original audit—**silent failures masked by unconditional `success=True`**—is fixed in `Orchestrator` and `StreamlitOrchestrator`, and all security (**S1–S3**), backend concurrency/lifecycle (**C6**), 4-phase E2E workflow recovery, and packaging hygiene (**D5–D6**) fixes are verified by `pytest`. Remaining work is limited to optional streaming UI progress (**D2**) and keeping `SKILL.md` untracked (**D7**).
+> The single most important architectural insight from the original audit—**silent failures masked by unconditional `success=True`**—is fixed in `Orchestrator` and `StreamlitOrchestrator`, and all security (**S1–S3**), backend concurrency/lifecycle (**C6**), 4-phase E2E workflow recovery, CI gates, observability, resilience, multi-table history, alerting, and guarded remediation are verified by `pytest`, `ruff`, and `mypy`.
 
 ---
 
@@ -54,8 +54,8 @@ All critical runtime blockers (**C1–C6**), high-severity correctness/design fl
 | `agent/tool/SnowflakeQueryToolFactory.py` | Fixed | H3 fixed: strips `data_frame`, JSON-safe serialization, and 50-row cap. |
 | `agent/tool/SnowflakeDataProfilingToolFactory.py` | OK | Updated to use `get_backend_label()`. |
 | `agent/tool/ProfilingReportReaderToolFactory.py` | OK | Wraps `read_json_report` with `strict=True`. |
-| `streamlit_app.py` | Improved | C5 fixed (`results["success"]` checked). Still blocks on `asyncio.run(...)` before rendering phase cards (D2). |
-| `WorkflowRunner.py` | OK | Passes `max_rounds=20` (honored). |
+| `streamlit_app.py` | Fixed | C5 and D2 fixed (`WorkflowRunnerThread` + queue progress streaming, Cancel, Historical Trends, and Guarded Remediation panel). |
+| `WorkflowRunner.py` | Improved | Supports CLI flags (`--backend`, `--target-table`, `--once`, `--schedule-interval-seconds`, `--max-iterations`, `--alert`, `--quiet`, `--json-output`). |
 | `requirements.txt` | Fixed | D5 fixed: added `duckdb`, `psycopg[binary]`, `setuptools<81`; removed unused `snowflake-sqlalchemy`. |
 | `run_streamlit.sh` | Fixed | D1 fixed: delegates dependency installation to `pip install -r requirements.txt`. |
 | `.env.template` | Fixed | S3 fixed: sanitized Snowflake placeholders and `DATASENTINEL_READONLY` default role. |
