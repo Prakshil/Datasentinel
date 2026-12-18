@@ -5,3 +5,4 @@ venv/
 ge_reports/
 .DS_Store
 agents.egg-info
+datasentinel.egg-info/

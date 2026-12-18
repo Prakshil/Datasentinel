@@ -8,7 +8,6 @@ autogen-ext[openai]==0.7.5
 
 # Snowflake Database Integration (used when DB_BACKEND=snowflake)
 snowflake-connector-python==3.18.0
-snowflake-sqlalchemy==1.7.7
 
 # Local DuckDB backend (default; no credentials required)
 duckdb>=1.1,<2
