@@ -22,7 +22,7 @@ class ModelFactory:
     """Factory to create model client instances."""
 
     @staticmethod
-    def get_model(model: str = "gpt-4o-mini"):
+    def get_model(model: str = "gpt-4o-mini", max_tokens: int | None = None):
         """
         Create an AutoGen OpenAI-compatible chat client.
 
@@ -77,11 +77,14 @@ class ModelFactory:
         if model_info is not None:
             kwargs["model_info"] = model_info
 
-        raw_max_tokens = os.environ.get("OPENAI_MAX_TOKENS") or os.environ.get("MODEL_MAX_TOKENS")
-        if raw_max_tokens and raw_max_tokens.strip():
-            kwargs["max_tokens"] = int(raw_max_tokens.strip())
-        elif base_url and "openrouter.ai" in base_url.lower():
-            # Prevent OpenRouter from reserving the model's full 65k output limit against credits.
-            kwargs["max_tokens"] = 4096
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        else:
+            raw_max_tokens = os.environ.get("OPENAI_MAX_TOKENS") or os.environ.get("MODEL_MAX_TOKENS")
+            if raw_max_tokens and raw_max_tokens.strip():
+                kwargs["max_tokens"] = int(raw_max_tokens.strip())
+            elif base_url and "openrouter.ai" in base_url.lower():
+                # Prevent OpenRouter from reserving the model's full 65k output limit against credits.
+                kwargs["max_tokens"] = 4096
 
         return OpenAIChatCompletionClient(**kwargs)

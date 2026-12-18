@@ -52,9 +52,17 @@ if __name__ == "__main__":
             analysis = results["analysis"]
             print(f"\nIssues Found: {len(analysis.issues)}")
             print(f"Recommendations: {len(analysis.recommendations)}")
-        
+
         if results.get("report"):
-            print(f"\nFinal Report: Generated ✓")
+            report_path = results.get("report_path")
+            suffix = f" ({report_path})" if report_path else ""
+            print(f"\nFinal Report: Generated{suffix}")
+
+        if results.get("phase_status"):
+            print(f"Phase Status: {results['phase_status']}")
+
+        if results.get("error"):
+            print(f"Error: {results['error']}")
         
         print("="*80)
     
