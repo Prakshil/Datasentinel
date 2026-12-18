@@ -305,16 +305,16 @@ class PostgresQueryEngine:
             effective_schema = schema.strip() if schema and schema.strip() else self.schema
             query = """
                 SELECT
-                    c.column_name AS COLUMN_NAME,
-                    c.data_type AS DATA_TYPE,
-                    c.is_nullable AS IS_NULLABLE,
-                    c.column_default AS COLUMN_DEFAULT,
-                    c.ordinal_position AS ORDINAL_POSITION,
+                    c.column_name AS "COLUMN_NAME",
+                    c.data_type AS "DATA_TYPE",
+                    c.is_nullable AS "IS_NULLABLE",
+                    c.column_default AS "COLUMN_DEFAULT",
+                    c.ordinal_position AS "ORDINAL_POSITION",
                     pg_catalog.col_description(
                         (pg_catalog.quote_ident(c.table_schema) || '.'
                          || pg_catalog.quote_ident(c.table_name))::regclass,
                         c.ordinal_position
-                    ) AS COMMENT
+                    ) AS "COMMENT"
                 FROM information_schema.columns c
                 WHERE UPPER(c.table_name) = UPPER(%s)
                   AND UPPER(c.table_schema) = UPPER(%s)
@@ -352,16 +352,16 @@ class PostgresQueryEngine:
             effective_schema = schema.strip() if schema and schema.strip() else self.schema
             query = """
                 SELECT
-                    t.table_catalog AS DATABASE_NAME,
-                    t.table_schema AS SCHEMA_NAME,
-                    t.table_name AS TABLE_NAME,
-                    t.table_type AS TABLE_TYPE,
-                    NULL::bigint AS ROW_COUNT,
-                    NULL::bigint AS BYTES,
+                    t.table_catalog AS "DATABASE_NAME",
+                    t.table_schema AS "SCHEMA_NAME",
+                    t.table_name AS "TABLE_NAME",
+                    t.table_type AS "TABLE_TYPE",
+                    NULL::bigint AS "ROW_COUNT",
+                    NULL::bigint AS "BYTES",
                     pg_catalog.obj_description(
                         (pg_catalog.quote_ident(t.table_schema) || '.'
                          || pg_catalog.quote_ident(t.table_name))::regclass
-                    ) AS COMMENT
+                    ) AS "COMMENT"
                 FROM information_schema.tables t
                 WHERE t.table_type = 'BASE TABLE'
                   AND t.table_schema NOT IN ('pg_catalog', 'information_schema')

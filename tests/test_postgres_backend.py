@@ -260,6 +260,37 @@ def test_list_tables_excludes_system_schemas(mocker, engine):
     assert params == ("public",)
 
 
+def test_postgres_metadata_queries_quote_uppercase_aliases(mocker, engine):
+    """Unquoted AS TABLE_NAME folds to lowercase in PostgreSQL, breaking dict keys."""
+    import re
+
+    executed_queries: list[str] = []
+
+    def fake_execute(query, goal, return_format, params):
+        executed_queries.append(query)
+        return {"success": True, "data": [], "row_count": 0}
+
+    mocker.patch.object(engine, "_execute", side_effect=fake_execute)
+    engine.list_tables("", "")
+    engine.get_table_info("RIDEBOOKING", "", "")
+
+    assert len(executed_queries) == 2
+    list_sql, info_sql = executed_queries
+
+    for expected_alias in ('"DATABASE_NAME"', '"SCHEMA_NAME"', '"TABLE_NAME"', '"TABLE_TYPE"'):
+        assert f"AS {expected_alias}" in list_sql
+
+    for expected_alias in ('"COLUMN_NAME"', '"DATA_TYPE"', '"IS_NULLABLE"', '"ORDINAL_POSITION"'):
+        assert f"AS {expected_alias}" in info_sql
+
+    for sql_text in (list_sql, info_sql):
+        unquoted_upper = [
+            alias
+            for alias in re.findall(r"\bAS\s+([A-Z][A-Z0-9_]*)\b", sql_text)
+        ]
+        assert unquoted_upper == [], f"Unquoted uppercase PostgreSQL aliases fold to lowercase: {unquoted_upper}"
+
+
 def test_test_connection_returns_server_details(mocker, engine):
     connection, cursor = _fake_connection(mocker)
     cursor.description = [
