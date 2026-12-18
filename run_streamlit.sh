@@ -26,8 +26,8 @@ source .venv/bin/activate
 
 # Check if streamlit is installed
 if ! command -v streamlit &> /dev/null; then
-    echo "❌ Streamlit not found. Installing..."
-    pip install streamlit==1.39.0
+    echo "❌ Streamlit not found. Installing dependencies..."
+    pip install -r requirements.txt
 fi
 
 # Run the Streamlit app

@@ -1,6 +1,6 @@
 # 🛡️ DataSentinel — Multi-Agent Data Quality Analysis Platform
 
-> **Automatically detect, profile, and report data quality issues in your Snowflake data warehouse using a coordinated team of AI agents.**
+> **Automatically detect, profile, and report data quality issues across DuckDB, PostgreSQL, or Snowflake using a coordinated team of 5 AI agents.**
 
 ---
 
@@ -58,7 +58,7 @@ The result: **in minutes instead of hours**, you get a complete, structured data
 - **📄 HTML Reports** — Auto-generated professional reports with tab navigation linking to detailed profiling outputs.
 - **🌐 Streamlit UI** — A real-time web interface to submit goals, monitor phase progress, and download reports.
 - **🔌 Flexible LLM Backend** — Works with OpenAI, OpenRouter, or local Ollama models via a single `ModelFactory`.
-- **❄️ Snowflake Native** — Queries run directly on your Snowflake warehouse; no data movement required.
+- **🗄️ Pluggable SQL Backends** — Runs locally out of the box with **DuckDB** (auto-seeded sample `RIDEBOOKING` table), or connects to **PostgreSQL** (`DB_BACKEND=postgres`) or **Snowflake** (`DB_BACKEND=snowflake`).
 
 ---
 
@@ -106,13 +106,13 @@ PlannerAgent   ▼  ▼      SummarizerAgent ReportAgent
   - `success_criteria[]` — measurable conditions indicating the analysis is complete
 
 #### 🔍 DataAgent (`agent/DataAgent.py`)
-- Equipped with three Snowflake tools: `execute_query`, `table_info`, `list_tables`.
-- Receives a query goal and generates **one focused Snowflake SQL query** per goal.
-- Applies safe query practices (e.g., `TRY_CAST` for nullable numeric columns, never `TRY_CAST` on DATE/TIME).
-- Returns a `DataAgentReport` with the SQL used, row counts, sample data, and a plain-English summary.
+- Equipped with three SQL tools: `execute_query`, `get_table_info`, `list_tables`.
+- Receives a query goal and generates **one focused SQL query** per goal using dialect rules from `QueryEngineFactory`.
+- Applies safe query practices (e.g., `TRY_CAST` on DuckDB/Snowflake or `CAST(NULLIF(...))` on PostgreSQL).
+- Returns a `DataAgentReport` with the SQL used, row counts, bounded sample data, and a plain-English summary.
 
 #### 📈 DataProfilingAgent (`agent/DataProfilingAgent.py`)
-- Uses the `profile_data` tool which runs `ydata-profiling` on a Snowflake query result.
+- Uses the `profile_data` tool which runs `ydata-profiling` on query results from the configured backend (capped at 100,000 rows by default).
 - Generates both an **HTML interactive report** (histograms, correlation heatmaps) and a **JSON report** (machine-readable statistics).
 - Reports are saved to `ge_reports/` and linked from the final HTML output.
 
@@ -185,7 +185,7 @@ DataSentinel-main/
 | Requirement | Version |
 |-------------|---------|
 | Python | 3.10+ |
-| Snowflake account | Any tier |
+| SQL Backend | DuckDB (default, zero config), PostgreSQL, or Snowflake |
 | LLM API access | OpenAI / OpenRouter / Ollama |
 
 ### Step 1: Clone the Repository
@@ -241,16 +241,23 @@ OPENAI_API_KEY=anything
 OPENAI_BASE_URL=http://localhost:11434/v1
 OPENAI_MODEL=llama3
 
-# ── Snowflake Credentials ──────────────────────────────────
-SNOWFLAKE_ACCOUNT=your-account-id       # e.g. abc12345.us-east-1
-SNOWFLAKE_USER=your_username
-SNOWFLAKE_PASSWORD=your_password
+# ── Database Backend (duckdb by default) ─────────────────
+DB_BACKEND=duckdb
+DUCKDB_PATH=./data/datasentinel.duckdb
 
-# ── Optional Snowflake Settings ───────────────────────────
-SNOWFLAKE_WAREHOUSE=COMPUTE_WH
-SNOWFLAKE_DATABASE=your_database
-SNOWFLAKE_SCHEMA=PUBLIC
-SNOWFLAKE_ROLE=ACCOUNTADMIN
+# Option B: PostgreSQL
+# DB_BACKEND=postgres
+# POSTGRES_DSN=postgresql://datasentinel:datasentinel@localhost:5432/datasentinel
+
+# Option C: Snowflake (optional)
+# DB_BACKEND=snowflake
+# SNOWFLAKE_ACCOUNT=your-account-id
+# SNOWFLAKE_USER=your_username
+# SNOWFLAKE_PASSWORD=your_password
+# SNOWFLAKE_WAREHOUSE=COMPUTE_WH
+# SNOWFLAKE_DATABASE=your_database
+# SNOWFLAKE_SCHEMA=PUBLIC
+# SNOWFLAKE_ROLE=DATASENTINEL_READONLY
 ```
 
 ### Step 5: Configure Your Schema
@@ -285,8 +292,8 @@ streamlit run streamlit_app.py
 Open your browser at `http://localhost:8501`. You'll see:
 
 1. A **text area** to describe your data quality goal in plain English.
-2. A **Run Analysis button** that triggers the 4-agent pipeline.
-3. **Real-time phase cards** showing Planning → Investigation → Analysis → Reporting progress.
+2. A **Run Analysis button** that triggers the 5-agent, 4-phase pipeline.
+3. **Phase cards and status logs** showing Planning → Investigation → Analysis → Reporting progress.
 4. A **summary panel** with issue counts, recommendation counts, and a download button for the HTML report.
 
 **Example goals to try:**
@@ -386,7 +393,7 @@ DataSentinel's `ModelFactory` supports any **OpenAI-compatible API**. The factor
 | **Ollama** (local) | `http://localhost:11434/v1` | `llama3`, `mistral` |
 | **Azure OpenAI** | Your Azure endpoint | `gpt-4` |
 
-> **Tip:** `gpt-4o-mini` gives the best speed-to-quality ratio for this workflow. If using OpenRouter on a free tier, `meta-llama/llama-3.1-8b-instruct` is a solid free option.
+> **Tip:** `openai/gpt-5-mini` or `z-ai/glm-5.3:free` on OpenRouter (or `gpt-4o-mini` on OpenAI) support tool calling and structured output reliably. For models without native structured output, set `MODEL_SUPPORTS_STRUCTURED_OUTPUT=false`.
 
 ---
 
@@ -410,7 +417,7 @@ python -m pytest tests/tool/ -v
 - **Credentials** are loaded exclusively from `.env` and never hardcoded. The `.env` file is in `.gitignore`.
 - **Agents are instructed** via system prompts to never output credentials, API keys, or PII in any query result or report.
 - **Data sampling** in reports is limited — agents use `LIMIT` clauses and return only row counts + non-sensitive summaries.
-- **Snowflake role permissions** can be restricted (e.g., use a read-only role for DataSentinel).
+- **SQL backend isolation** — DuckDB runs locally with no credentials; PostgreSQL and Snowflake support dedicated read-only roles.
 
 ---
 
@@ -447,7 +454,8 @@ This project is licensed under the MIT License.
 
 - [**Microsoft AutoGen**](https://github.com/microsoft/autogen) — Multi-agent framework powering agent coordination
 - [**ydata-profiling**](https://github.com/ydataai/ydata-profiling) — Statistical profiling and HTML report generation
-- [**Snowflake Python Connector**](https://docs.snowflake.com/en/developer-guide/python-connector/python-connector) — Snowflake database integration
+- [**DuckDB**](https://duckdb.org/) & [**psycopg**](https://www.psycopg.org/) — Local and PostgreSQL SQL backends
+- [**Snowflake Python Connector**](https://docs.snowflake.com/en/developer-guide/python-connector/python-connector) — Optional Snowflake integration
 - [**Streamlit**](https://streamlit.io/) — Web UI framework
 - [**Pydantic**](https://docs.pydantic.dev/) — Structured output validation for agent responses
 

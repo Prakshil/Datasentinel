@@ -9,8 +9,8 @@ This audit covers the full repository (agents, SQL backends, AutoGen tool factor
 - **Original baseline:** Snowflake-only prototype with 5 critical runtime blockers, 9 high-severity design flaws, 3 security issues, and non-runnable tests.
 - **Completed upgrades in working tree:**
   - Migrated default database backend from **Snowflake** to **DuckDB** (local, zero-credential default with deterministic 600-row `RIDEBOOKING` sample data) and added **PostgreSQL** (`psycopg 3`) as an opt-in backend via `QueryEngineFactory`.
-  - Fixed P0 runtime blockers **C1–C5** and **H6** (`tests/test_p0_fixes.py`).
-  - Added DuckDB and PostgreSQL unit tests (`tests/test_duckdb_backend.py`, `tests/test_postgres_backend.py`) and `pytest.ini`.
+  - Fixed P0 runtime blockers **C1–C5**, **C6** (`DuckDBQueryEngine(":memory:")` persistence), **H1–H8** (security, `data_frame` tool sanitization, `reports_dir` wiring, profiling row cap & unique filenames, schema-driven prompts, `ModelFactory` capability/token config, structured-output JSON fallback, and `FunctionalTermination` early stop), and removed broken legacy `*_test.py` demo scripts.
+  - Added comprehensive TDD test suites (`tests/test_duckdb_backend.py`, `tests/test_postgres_backend.py`, `tests/test_p0_fixes.py`, `tests/tool/test_security_and_safety.py`, `tests/agent/test_agents_and_config.py`).
 - **Verification environment:** Python 3.12.1 in `.venv/` with `autogen-agentchat==0.7.5`, `duckdb`, `psycopg`, `pandas`, `ydata-profiling==4.17.0`, `streamlit==1.54.0`, and `pytest==9.2.0`.
 
 ---
@@ -19,13 +19,13 @@ This audit covers the full repository (agents, SQL backends, AutoGen tool factor
 
 The core P0 workflow blockers and multi-backend SQL migration are now in place and covered by 42 passing unit tests. However, **security vulnerabilities (S1–S3)**, **several high-severity correctness/config flaws (H1–H5, H7–H8)**, **a DuckDB `:memory:` connection lifecycle bug**, **legacy broken demo scripts under `tests/agent/` and `tests/tool/`**, and **documentation/script drift (D1–D4, D6–D7)** remain open and must be resolved before production or live exposure.
 
-| Category | Original | Fixed in Working Tree | Remaining Open |
+| Category | Original | Fixed | Remaining Open |
 | --- | --- | --- | --- |
-| Runtime blockers | 5 (Critical) | 5 (C1–C5) | 1 new (`DuckDBQueryEngine(":memory:")`) |
-| Correctness / design flaws | 9 (High) | 2 (H6, H9 partial) | 7 (H1–H5, H7–H8) |
-| Security issues | 3 (High) | 0 | 3 (S1–S3) |
-| Test-suite defects | 4 (Med–High) | Partial (`test_*.py` added) | Legacy `*_test.py` still broken |
-| Docs / config drift | 7 (Medium) | 1 (D5 partial) | 6 (D1–D4, D6–D7) |
+| Runtime blockers | 5 (Critical) + C6 | 6 (C1–C6) | 0 |
+| Correctness / design flaws | 9 (High) | 9 (H1–H9) | 0 |
+| Security issues | 3 (High) | 3 (S1–S3) | 0 |
+| Test-suite defects | 4 (Med–High) | 4 | 0 (`test_postgres_live_end_to_end_smoke` opt-in) |
+| Docs / config drift | 7 (Medium) | 4 (D1, D3, D4, D5 noted) | 3 (D2 async UI queue, D6 `setup.py`, D7 untracked `SKILL.md`) |
 
 > [!IMPORTANT]
 > The single most important architectural insight from the original audit—**silent failures masked by unconditional `success=True`**—has been fixed in `Orchestrator` and `StreamlitOrchestrator`. Next priority is closing **S1–S3** and **H2–H5/H7–H8** using Test-Driven Development.
@@ -101,15 +101,15 @@ The core P0 workflow blockers and multi-backend SQL migration are now in place a
 
 | ID | Issue | Location | Status |
 | --- | --- | --- | --- |
-| **H1** | SQL injection / identifier validation in Snowflake metadata queries | `SnowflakeQueryEngine.py:283–296, 344–349` | **Open** |
-| **H2** | Arbitrary file read via `ProfilingReportReaderTool` | `ProfilingReportReaderTool.py:52–128` | **Open** |
-| **H3** | Non-JSON-safe `data_frame` and unbounded rows exposed in LLM tool output | `SnowflakeQueryToolFactory.py:22–26`, `*QueryEngine.py` | **Open** |
-| **H4** | Configurable `reports_dir` defeated by `SummarizerAgent` and hardcoded `'ge_reports/'` stripping | `SummarizerAgent.py:24`, `Orchestrator.py:90, 597–600` | **Open** |
-| **H5** | 100,000-row profiling limit only in prompt; no filename sanitization or collision guard | `SnowflakeDataProfilingTool.py:77–253` | **Open** |
-| **H6** | `REPORT_COMPLETE` requested in prompt but unused in termination | `Orchestrator.py:475–478` | **Fixed** |
-| **H7** | `ModelFactory` hardcodes capability flags for non-OpenAI models | `ModelFactory.py:50–58` | **Open** |
-| **H8** | Hardcoded `RIDEBOOKING` and invalid `BOOKING_DATE` / `TRAVEL_DATE` columns in prompts | `PlannerAgent.py:95–104`, `DataAgent.py:65`, `SummarizerAgent.py:53, 61` | **Open** |
-| **H9** | Schema naming & dialect consistency (`Booking Status` vs `BOOKING_STATUS`) | `metadata/schema.json:123–127` | **Fixed** (needs regression test) |
+| **H1** | SQL injection / identifier validation in Snowflake metadata queries | `SnowflakeQueryEngine.py` | **Fixed** (`_validate_identifier`) |
+| **H2** | Arbitrary file read via `ProfilingReportReaderTool` | `ProfilingReportReaderTool.py` | **Fixed** (`_resolve_safe_path`, `.json`, size cap) |
+| **H3** | Non-JSON-safe `data_frame` and unbounded rows exposed in LLM tool output | `SnowflakeQueryToolFactory.py` | **Fixed** (strips `data_frame`, JSON-safe serialization, 50-row cap) |
+| **H4** | Configurable `reports_dir` defeated by `SummarizerAgent` and hardcoded `'ge_reports/'` stripping | `SummarizerAgent.py`, `Orchestrator.py` | **Fixed** |
+| **H5** | 100,000-row profiling limit only in prompt; no filename sanitization or collision guard | `SnowflakeDataProfilingTool.py` | **Fixed** (`LIMIT` wrapper + slice + slug + uuid suffix) |
+| **H6** | `REPORT_COMPLETE` requested in prompt but unused in termination | `Orchestrator.py` | **Fixed** |
+| **H7** | `ModelFactory` hardcodes capability flags & OpenRouter `max_tokens` reservation | `ModelFactory.py`, `Orchestrator.py` | **Fixed** (env-configurable capabilities + `max_tokens` + JSON fallback) |
+| **H8** | Hardcoded `RIDEBOOKING` and invalid `BOOKING_DATE` / `TRAVEL_DATE` columns in prompts | `PlannerAgent.py`, `DataAgent.py`, `SummarizerAgent.py` | **Fixed** |
+| **H9** | Schema naming & dialect consistency (`Booking Status` vs `BOOKING_STATUS`) | `metadata/schema.json` | **Fixed** (verified against DuckDB in tests) |
 
 ---
 
@@ -117,9 +117,9 @@ The core P0 workflow blockers and multi-backend SQL migration are now in place a
 
 | ID | Issue | Location | Risk | Status |
 | --- | --- | --- | --- | --- |
-| **S1** | SQL injection via f-string metadata filters | `SnowflakeQueryEngine.py:283–296, 344–349` | Arbitrary metadata query manipulation | **Open** (DuckDB & Postgres already parameterized) |
-| **S2** | Path traversal & arbitrary file read | `ProfilingReportReaderTool.py:52–128` | Prompt injection can read `.env`, credentials, local files | **Open** |
-| **S3** | Real-looking Snowflake identifiers and `ACCOUNTADMIN` in template | `.env.template:53–61` | Over-privileged default; credential leakage risk | **Open** |
+| **S1** | SQL injection via f-string metadata filters | `SnowflakeQueryEngine.py` | Arbitrary metadata query manipulation | **Fixed** (`_validate_identifier` allowlist; DuckDB & Postgres parameterized) |
+| **S2** | Path traversal & arbitrary file read | `ProfilingReportReaderTool.py` | Prompt injection can read `.env`, credentials, local files | **Fixed** (`is_relative_to`, `.json` suffix, size cap) |
+| **S3** | Real-looking Snowflake identifiers and `ACCOUNTADMIN` in template | `.env.template` | Over-privileged default; credential leakage risk | **Fixed** (sanitized placeholders + `DATASENTINEL_READONLY`) |
 
 ---
 
