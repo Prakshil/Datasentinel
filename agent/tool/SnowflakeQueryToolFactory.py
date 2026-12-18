@@ -1,6 +1,6 @@
 import datetime
 import decimal
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import pandas as pd
 from autogen_core.tools import FunctionTool
@@ -39,10 +39,14 @@ class SnowflakeQueryToolFactory:
 
     DEFAULT_MAX_RESULT_ROWS = 50
 
-    def __init__(self, max_result_rows: int = DEFAULT_MAX_RESULT_ROWS):
+    def __init__(
+        self,
+        max_result_rows: int = DEFAULT_MAX_RESULT_ROWS,
+        query_engine: Optional[Any] = None,
+    ):
         if max_result_rows <= 0:
             raise ValueError("max_result_rows must be positive")
-        self.snowflake_instance = get_query_engine()
+        self.snowflake_instance = query_engine if query_engine is not None else get_query_engine()
         self.max_result_rows = max_result_rows
 
     def _execute_query_for_agent(

@@ -54,13 +54,19 @@ class SnowflakeDataProfilingTool:
     
     DEFAULT_MAX_ROWS = 100_000
 
-    def __init__(self, reports_dir: str = "ge_reports", max_rows: Optional[int] = None):
+    def __init__(
+        self,
+        reports_dir: str = "ge_reports",
+        max_rows: Optional[int] = None,
+        query_engine: Optional[Any] = None,
+    ):
         """
         Initialize the SnowflakeDataProfilingTool.
         
         Args:
             reports_dir (str): Directory path for storing generated reports
             max_rows (Optional[int]): Maximum rows to profile per run (defaults to PROFILING_MAX_ROWS or 100,000)
+            query_engine (Optional[Any]): Optional pre-constructed SQL query engine for reuse
         """
         load_dotenv()
 
@@ -70,8 +76,8 @@ class SnowflakeDataProfilingTool:
             raise ValueError("max_rows must be a positive integer")
         self.max_rows = resolved_max
         
-        # Initialize the configured query engine (DuckDB by default)
-        self.query_engine = get_query_engine()
+        # Initialize or reuse the configured query engine (DuckDB by default)
+        self.query_engine = query_engine if query_engine is not None else get_query_engine()
         
         # Set up logging
         log_level = os.environ.get('LOG_LEVEL', 'ERROR').upper()

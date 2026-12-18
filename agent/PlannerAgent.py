@@ -1,8 +1,11 @@
-import json
-import os
-from pydantic import BaseModel
+from typing import Any, Optional
+
 from autogen_agentchat.agents import AssistantAgent
+from pydantic import BaseModel
+
 from agent.model.ModelFactory import ModelFactory
+from agent.prompts import build_planner_prompt
+from agent.schema import load_static_schema
 
 
 class QueryTask(BaseModel):
@@ -28,27 +31,27 @@ class PlannerAgent:
     """
     Planner Agent that takes a data quality goal and creates a comprehensive plan
     with specific tasks for DataAgent (queries) and DataProfilingAgent (profiling).
-    
-    This agent:
-    - Understands data quality goals
-    - Reads table schema from metadata/schema.json
-    - Plans appropriate tasks for DataAgent to gather evidence
-    - Plans profiling analyses to understand distributions and patterns
-    - Sequences tasks for optimal analysis
-    - Provides clear success criteria
     """
 
-    def __init__(self, name="PlannerAgent", system_message=None):
+    def __init__(
+        self,
+        name: str = "PlannerAgent",
+        system_message: Optional[str] = None,
+        model_client: Optional[Any] = None,
+        schema: Optional[dict[str, Any]] = None,
+    ):
         """
         Initialize the PlannerAgent.
-        
+
         Args:
-            name (str): Name of the agent
-            system_message (str): Custom system message/prompt for the agent
+            name: Name of the agent
+            system_message: Custom system message/prompt for the agent
+            model_client: Optional pre-built model client for reuse
+            schema: Optional pre-loaded/introspected schema dictionary
         """
-        self.model = ModelFactory.get_model()
-        self.schema = self._load_schema()
-        
+        self.model = model_client if model_client is not None else ModelFactory.get_model()
+        self.schema = schema if schema is not None else self._load_schema()
+
         self.agent = AssistantAgent(
             name=name,
             model_client=self.model,
@@ -56,57 +59,17 @@ class PlannerAgent:
             system_message=system_message or self._system_message(),
             model_client_stream=False,  # Disable streaming for structured output
             reflect_on_tool_use=False,  # Planner doesn't use tools, it creates plans
-            output_content_type=DataQualityPlan
+            output_content_type=DataQualityPlan,
         )
-    
+
     def _load_schema(self) -> dict:
         """Load table schema from metadata/schema.json"""
-        schema_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'metadata', 'schema.json')
-        try:
-            with open(schema_path, 'r') as f:
-                return json.load(f)
-        except FileNotFoundError:
-            print(f"Warning: Schema file not found at {schema_path}")
-            return {}
-        except json.JSONDecodeError:
-            print(f"Warning: Invalid JSON in schema file {schema_path}")
-            return {}
-    
+        return load_static_schema()
+
     def _system_message(self) -> str:
         """Return the default agent description/system prompt."""
-        
-        # Extract known data quality issues
-        quality_notes = self.schema.get('data_quality_notes', [])
-        quality_notes_text = "\n    ".join(quality_notes) if quality_notes else "None"
-        
-        table_name = self.schema.get("table_name", "the configured table")
-        schema_json = json.dumps(self.schema, indent=2) if self.schema else "{}"
-        
-        return f"""{{
-            "role": "You are the Planner Agent. Given a data quality goal and database_schema for {table_name}, create a structured execution plan with tasks for DataAgent (SQL investigations) and DataProfilingAgent (profiling analysis).",
+        return build_planner_prompt(self.schema)
 
-            "database_schema": {schema_json},
-
-            "responsibilities": [
-                "Break down the data quality goal into actionable tasks using only columns from database_schema",
-                "Define 3-4 investigation goals for DataAgent and 1 profiling goal for DataProfilingAgent tailored to {table_name}",
-                "Sequence tasks logically and define measurable success criteria"
-            ],
-
-            "task_design_guidelines": {{
-                "query_tasks": "Each item must specify a concrete investigation goal referencing exact column names from database_schema (for example checking NULLs, literal 'null' strings, duplicates, negative/out-of-range numeric values, or cross-column status inconsistencies).",
-                "profiling_tasks": "Specify at least one profiling goal targeting {table_name} or key numeric/categorical columns from database_schema."
-            }},
-
-            "constraints": [
-                "Use only valid columns from database_schema",
-                "Focus on what to analyze, not how to query",
-                "Maintain privacy—never expose credentials or sensitive data"
-            ],
-
-            "termination_condition": "The plan is complete when it includes required DataAgent and profiling goals, follows schema rules, and meets success criteria."
-        }}"""
-    
     def get_agent(self):
         """Return the AutoGen agent instance"""
         return self.agent

@@ -156,7 +156,7 @@ All legacy broken demo scripts under `tests/agent/` and `tests/tool/` have been 
 - `matplotlib.use('Agg')` before importing `ydata_profiling` avoids GUI backend errors.
 - `asyncio.gather(..., return_exceptions=True)` prevents one task failure from cancelling sibling tasks.
 - `DuckDBQueryEngine` and `PostgresQueryEngine` already use bound SQL parameters (`?` and `%s`) for metadata queries.
-- `.gitignore` excludes `.env`, `.venv/`, `ge_reports/`, `agents.egg-info`, and `datasentinel.egg-info/`.
+- `.gitignore` excludes `.env`, `.venv/`, `ge_reports/`, `data/`, `agents.egg-info`, and `datasentinel.egg-info/`.
 
 ---
 
@@ -166,4 +166,5 @@ All legacy broken demo scripts under `tests/agent/` and `tests/tool/` have been 
 2. **Completed — Backend & Agent Correctness (C1–C6, H4, H6–H9):** Verified via `tests/test_p0_fixes.py`, `tests/test_duckdb_backend.py`, `tests/test_postgres_backend.py`, and `tests/agent/test_agents_and_config.py`.
 3. **Completed — Packaging, Test Suite & Hygiene Cleanup (D1, D3–D6):** Legacy demo scripts removed; `setup.py`, `requirements.txt`, `.gitignore`, `run_streamlit.sh`, `README.md`, and `audit.md` synced and verified via `tests/test_packaging_hygiene.py`.
 4. **Completed — E2E Workflow & Concurrency Hardening:** Full 4-phase `Orchestrator`/`WorkflowRunner` E2E flow, Phase 4 report recovery, and DuckDB/PostgreSQL/Snowflake concurrency & error-handling guards verified via `tests/test_e2e_workflow.py`, `tests/test_duckdb_backend.py`, and `tests/test_postgres_backend.py`.
-5. **Remaining — Workspace & UX Polish (D2, D7):** Keep `SKILL.md` (**D7**) untracked and out of commits; optionally replace blocking `asyncio.run(...)` in `streamlit_app.py` with incremental progress updates (**D2**).
+5. **Completed — Phase 2 Architecture, Config & Schema Introspection:** Centralized `Settings` (`agent/config.py`), live `INFORMATION_SCHEMA` introspection with static annotation merge (`agent/schema.py`), dependency injection across `Orchestrator`/agents/tool factories, versioned `agent/prompts/` templates, and HTML report XSS sanitization (`agent/html_sanitizer.py`), verified via `tests/test_phase2_architecture.py`.
+6. **Remaining — Workspace & UX Polish (D2, D7) and CI/Observability (P3–P5):** Keep `SKILL.md` (**D7**) untracked; optionally replace blocking `asyncio.run(...)` in `streamlit_app.py` with incremental progress updates (**D2**) and add GitHub Actions CI + structured logging (`run_id`).

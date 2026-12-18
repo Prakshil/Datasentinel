@@ -1,11 +1,14 @@
-import os
-import json
-from agent.tool.SnowflakeDataProfilingToolFactory import SnowflakeDataProfilingToolFactory
-from agent.tool.QueryEngineFactory import get_backend_label
+from typing import Any, List, Optional
+
 from autogen_agentchat.agents import AssistantAgent
-from agent.model.ModelFactory import ModelFactory
 from pydantic import BaseModel
-from typing import List, Optional, Dict, Any
+
+from agent.model.ModelFactory import ModelFactory
+from agent.prompts import build_profiling_prompt
+from agent.schema import load_static_schema
+from agent.tool.QueryEngineFactory import get_backend_label
+from agent.tool.SnowflakeDataProfilingToolFactory import SnowflakeDataProfilingToolFactory
+
 
 class DataProfilingTasksExecuted(BaseModel):
     """Result of a single data profiling operation"""
@@ -16,38 +19,54 @@ class DataProfilingTasksExecuted(BaseModel):
     html_report_path: str  # Path to generated HTML report
     json_report_path: str  # Path to generated JSON report
 
+
 class DataProfilingReport(BaseModel):
     """Complete report from DataProfilingAgent after executing profiling tasks"""
     plan_goal: str  # The original profiling goal
     tasks_executed: List[DataProfilingTasksExecuted]  # All profiling operations performed
     next_steps: List[str]  # Recommended follow-up actions
 
+
 class DataProfilingAgent:
     """
     A specialized agent for data profiling and quality assessment using ydata-profiling.
-    
-    This agent can:
-    - Profile datasets
-    - Generate comprehensive interactive HTML and JSON reports
-    - Analyze data quality metrics, correlations, and distributions
-    - Provide insights on data patterns and anomalies
     """
 
-    def __init__(self, name="DataProfilingAgent", system_message=None, reports_dir="ge_reports"):
+    def __init__(
+        self,
+        name: str = "DataProfilingAgent",
+        system_message: Optional[str] = None,
+        reports_dir: str = "ge_reports",
+        model_client: Optional[Any] = None,
+        query_engine: Optional[Any] = None,
+        schema: Optional[dict[str, Any]] = None,
+        max_rows: Optional[int] = None,
+    ):
         """
         Initialize the DataProfilingAgent.
-        
+
         Args:
-            name (str): Name of the agent
-            description (str): Custom description/system prompt for the agent
-            reports_dir (str): Directory for storing generated reports
+            name: Name of the agent
+            system_message: Custom system prompt for the agent
+            reports_dir: Directory for storing generated reports
+            model_client: Optional pre-built model client for reuse
+            query_engine: Optional pre-built SQL query engine for reuse
+            schema: Optional pre-loaded/introspected schema dictionary
+            max_rows: Optional row cap for profiling
         """
-        self.profiling_tool_factory = SnowflakeDataProfilingToolFactory(reports_dir=reports_dir)
-        self.model = ModelFactory.get_model()
+        factory_kwargs: dict[str, Any] = {"reports_dir": reports_dir}
+        if max_rows is not None:
+            factory_kwargs["max_rows"] = max_rows
+        if query_engine is not None:
+            factory_kwargs["query_engine"] = query_engine
+
+        self.profiling_tool_factory = SnowflakeDataProfilingToolFactory(**factory_kwargs)
+        self.max_rows = max_rows or 100_000
+        self.model = model_client if model_client is not None else ModelFactory.get_model()
         self.tools = [
             self.profiling_tool_factory.create_profile_tool()
         ]
-        self.schema = self._get_schema()
+        self.schema = schema if schema is not None else self._get_schema()
         self.agent = AssistantAgent(
             name=name,
             tools=self.tools,
@@ -59,72 +78,17 @@ class DataProfilingAgent:
             # not a ToolCallSummaryMessage.
             reflect_on_tool_use=True,
             max_tool_iterations=3,
-            output_content_type=DataProfilingReport
+            output_content_type=DataProfilingReport,
         )
-    
+
     def _system_message(self) -> str:
         """Return the default agent description/system prompt."""
-        schema_info = json.dumps(self.schema, indent=2) if self.schema else "No schema available"
-        backend_label = get_backend_label()
-
-        return f"""{{
-                "role": "You are the Data Profiling Agent. Given a profiling goal, determine the appropriate {backend_label} SQL query and use the profiling tool to analyze data quality and structure.",
-
-                "database_schema": {schema_info},
-
-                "capabilities": {{
-                    "tools": ["profile_data"],
-                    "actions": [
-                        "Identify and construct SQL for the configured database for profiling",
-                        "Run profiling to generate HTML and JSON reports",
-                        "Analyze nulls, distributions, correlations, and duplicates",
-                        "Summarize key data quality insights"
-                    ]
-                }},
-
-                "output_format": {{
-                    "plan_goal": "Original profiling goal",
-                    "tasks_executed": [
-                    {{
-                        "task_purpose": "Purpose of profiling task",
-                        "query_or_dataset": "SQL query or dataset profiled",
-                        "row_count": 0,
-                        "column_count": 0,
-                        "html_report_path": "path/to/report.html",
-                        "json_report_path": "path/to/report.json"
-                    }}
-                    ],
-                    "next_steps": ["Recommended follow-up actions"]
-                }},
-
-                "constraints": [
-                    "Profile up to 100,000 rows per run",
-                    "Use valid SQL for the configured database and schema columns only",
-                    "Return output strictly in JSON format matching DataProfilingReport",
-                    "Do not output extra text or explanations"
-                ],
-
-                "termination_condition": "Execute profiling once, produce a complete DataProfilingReport, and terminate after returning results."
-        }}"""
+        return build_profiling_prompt(self.schema, get_backend_label(), max_rows=self.max_rows)
 
     def _get_schema(self):
         """Load table schema from metadata/schema.json"""
-        schema_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'metadata', 'schema.json')
-        try:
-            with open(schema_path, 'r') as f:
-                return json.load(f)
-        except FileNotFoundError:
-            print(f"Warning: Schema file not found at {schema_path}")
-            return {}
-        except json.JSONDecodeError:
-            print(f"Warning: Invalid JSON in schema file {schema_path}")
-            return {}
-    
+        return load_static_schema()
+
     def get_agent(self):
-        """
-        Get the configured AutoGen agent.
-        
-        Returns:
-            AssistantAgent: Configured agent with ydata-profiling capabilities
-        """
+        """Get the configured AutoGen agent."""
         return self.agent

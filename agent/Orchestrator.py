@@ -32,11 +32,16 @@ from autogen_agentchat.teams import RoundRobinGroupChat
 from autogen_agentchat.ui import Console
 from pydantic import ValidationError
 
-from agent.PlannerAgent import PlannerAgent, DataQualityPlan
+from agent.config import Settings
 from agent.DataAgent import DataAgent, DataAgentReport
 from agent.DataProfilingAgent import DataProfilingAgent, DataProfilingReport
-from agent.SummarizerAgent import SummarizerAgent, DataQualityAgentReport
+from agent.html_sanitizer import sanitize_report_html
+from agent.model.ModelFactory import ModelFactory
+from agent.PlannerAgent import DataQualityPlan, PlannerAgent
 from agent.ReportAgent import ReportAgent, ReportResponse
+from agent.schema import load_effective_schema
+from agent.SummarizerAgent import DataQualityAgentReport, SummarizerAgent
+from agent.tool.QueryEngineFactory import get_query_engine
 
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -240,33 +245,104 @@ class Orchestrator:
 
     def __init__(
         self,
-        reports_dir: str = "ge_reports",
-        max_rounds: int = 7,
-        enable_console_output: bool = True
+        reports_dir: Optional[str] = None,
+        max_rounds: Optional[int] = None,
+        enable_console_output: bool = True,
+        settings: Optional[Settings] = None,
+        model_client: Optional[Any] = None,
+        query_engine: Optional[Any] = None,
+        schema: Optional[dict[str, Any]] = None,
     ):
         """
-        Initialize the Orchestrator with all required agents.
-        
-        Args:
-            reports_dir: Directory for storing generated reports
-            max_rounds: Maximum number of conversation rounds
-            enable_console_output: Whether to print progress to console
+        Initialize the Orchestrator with centralized settings and shared dependencies.
         """
-        self.reports_dir = Path(reports_dir)
+        overrides: dict[str, Any] = {}
+        if reports_dir is not None:
+            overrides["reports_dir"] = reports_dir
+        if max_rounds is not None:
+            overrides["max_rounds"] = max_rounds
+
+        self.settings = settings if settings is not None else Settings.from_env(**overrides)
+        if reports_dir is not None and settings is not None:
+            self.settings = self.settings.model_copy(update={"reports_dir": reports_dir})
+        if max_rounds is not None and settings is not None:
+            self.settings = self.settings.model_copy(update={"max_rounds": max_rounds})
+
+        self.reports_dir = Path(self.settings.reports_dir)
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        
-        self.max_rounds = max_rounds
+
+        self.max_rounds = self.settings.max_rounds
         self.enable_console_output = enable_console_output
         self._last_report_path: Optional[Path] = None
-        
+        self._query_engine = query_engine
+        self._model_client = model_client
+        self.schema = schema
+
+        if self.schema is None and self._query_engine is not None:
+            self.schema = load_effective_schema(
+                query_engine=self._query_engine,
+                schema_path=self.settings.schema_path,
+                target_table=self.settings.target_table,
+                introspect=self.settings.schema_introspection,
+            )
+
         # Initialize the agents that run sequentially. Investigation agents are
         # created per task below because AssistantAgent is not coroutine-safe.
         print("🔧 Initializing agents...")
-        self.planner_agent = PlannerAgent().get_agent()
-        self.summarizer_agent = SummarizerAgent(reports_dir=str(self.reports_dir)).get_agent()
-        self.report_agent = ReportAgent().get_agent()
+        planner_kwargs: dict[str, Any] = {}
+        summarizer_kwargs: dict[str, Any] = {"reports_dir": str(self.reports_dir)}
+        report_kwargs: dict[str, Any] = {}
+        if self._model_client is not None:
+            planner_kwargs["model_client"] = self._model_client
+            summarizer_kwargs["model_client"] = self._model_client
+            report_kwargs["model_client"] = self._model_client
+        if self.schema is not None:
+            planner_kwargs["schema"] = self.schema
+            summarizer_kwargs["schema"] = self.schema
+
+        self.planner_agent = PlannerAgent(**planner_kwargs).get_agent()
+        self.summarizer_agent = SummarizerAgent(**summarizer_kwargs).get_agent()
+        self.report_agent = ReportAgent(**report_kwargs).get_agent()
 
         print("✅ All agents initialized successfully")
+
+    def _get_query_engine(self) -> Any:
+        """Lazily obtain and reuse one SQL query engine across the workflow."""
+        if self._query_engine is None:
+            backend = self.settings.db_backend if hasattr(self, "settings") else None
+            self._query_engine = get_query_engine(backend)
+        return self._query_engine
+
+    def _get_model_client(self) -> Any:
+        """Lazily obtain and reuse one LLM client across workflow agents."""
+        if self._model_client is None:
+            settings = getattr(self, "settings", None)
+            self._model_client = ModelFactory.get_model(settings=settings)
+        return self._model_client
+
+    def _ensure_live_schema(self) -> None:
+        """Introspect live table schema on run_analysis when schema was not injected."""
+        if getattr(self, "schema", None) is not None or not hasattr(self, "settings"):
+            return
+        if not self.settings.schema_introspection:
+            return
+        engine = self._get_query_engine()
+        discovered = load_effective_schema(
+            query_engine=engine,
+            schema_path=self.settings.schema_path,
+            target_table=self.settings.target_table,
+            introspect=True,
+        )
+        if discovered:
+            self.schema = discovered
+            if discovered.get("schema_source") == "live_introspection":
+                model = self._get_model_client()
+                self.planner_agent = PlannerAgent(model_client=model, schema=self.schema).get_agent()
+                self.summarizer_agent = SummarizerAgent(
+                    reports_dir=str(self.reports_dir),
+                    model_client=model,
+                    schema=self.schema,
+                ).get_agent()
 
     def _phase_termination(self, expected_type: type, *extra_conditions: Any):
         """Stop as soon as ``expected_type`` is produced, or at ``max_rounds``."""
@@ -278,12 +354,30 @@ class Orchestrator:
         return condition
 
     def _create_data_agent(self):
-        """Create a fresh data agent for one investigation task."""
-        return DataAgent().get_agent()
+        """Create a fresh data agent for one investigation task, reusing shared resources."""
+        kwargs: dict[str, Any] = {}
+        if getattr(self, "_model_client", None) is not None:
+            kwargs["model_client"] = self._model_client
+        if getattr(self, "_query_engine", None) is not None:
+            kwargs["query_engine"] = self._query_engine
+        if getattr(self, "schema", None) is not None:
+            kwargs["schema"] = self.schema
+        if hasattr(self, "settings"):
+            kwargs["max_result_rows"] = self.settings.query_max_result_rows
+        return DataAgent(**kwargs).get_agent()
 
     def _create_profiling_agent(self):
-        """Create a fresh profiling agent for one profiling task."""
-        return DataProfilingAgent(reports_dir=str(self.reports_dir)).get_agent()
+        """Create a fresh profiling agent for one profiling task, reusing shared resources."""
+        kwargs: dict[str, Any] = {"reports_dir": str(self.reports_dir)}
+        if getattr(self, "_model_client", None) is not None:
+            kwargs["model_client"] = self._model_client
+        if getattr(self, "_query_engine", None) is not None:
+            kwargs["query_engine"] = self._query_engine
+        if getattr(self, "schema", None) is not None:
+            kwargs["schema"] = self.schema
+        if hasattr(self, "settings"):
+            kwargs["max_rows"] = self.settings.profiling_max_rows
+        return DataProfilingAgent(**kwargs).get_agent()
 
     @staticmethod
     def _output_status(output: Any) -> str:
@@ -357,6 +451,7 @@ class Orchestrator:
         }
 
         try:
+            self._ensure_live_schema()
             print(f"\n{'='*80}")
             print(f"🎯 Starting Data Quality Analysis")
             print(f"{'='*80}")
@@ -763,10 +858,11 @@ class Orchestrator:
                 response = await self._run_reporting_fallback(task, report_agent_name)
 
             if response and response.html:
-                report_path = self._save_html_report(response.html, goal)
+                sanitized_html = sanitize_report_html(response.html)
+                report_path = self._save_html_report(sanitized_html, goal)
                 self._last_report_path = report_path
                 print(f"✅ Report generated and saved to: {report_path}")
-                return response.html
+                return sanitized_html
 
             print("⚠️ Warning: Could not extract report from report agent response")
             return None
@@ -887,7 +983,7 @@ class Orchestrator:
         return task
     
     def _save_html_report(self, html: str, goal: str) -> Path:
-        """Save HTML report to file."""
+        """Sanitize and save HTML report to file."""
         from datetime import datetime
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         # Create safe filename from goal
@@ -895,10 +991,11 @@ class Orchestrator:
         safe_goal = safe_goal.strip()[:50] or "report"  # Limit length
         filename = f"data_quality_report_{safe_goal}_{timestamp}.html"
         report_path = self.reports_dir / filename
-        
+        sanitized_html = sanitize_report_html(html)
+
         with open(report_path, 'w', encoding='utf-8') as f:
-            f.write(html)
-        
+            f.write(sanitized_html)
+
         return report_path
     
     def _save_results(self, results: Dict[str, Any]) -> None:

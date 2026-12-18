@@ -12,9 +12,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any
 
+from agent.config import Settings
+from agent.html_sanitizer import sanitize_report_html
 from agent.Orchestrator import Orchestrator
 
-DEFAULT_REPORTS_DIR = os.getenv("REPORTS_DIR", "ge_reports")
+_APP_SETTINGS = Settings.from_env(load_env=False)
+DEFAULT_REPORTS_DIR = _APP_SETTINGS.reports_dir
 
 
 # Page configuration
@@ -457,6 +460,7 @@ def main():
                 report_path = html_reports[0]
                 with open(report_path, 'r', encoding='utf-8') as f:
                     report_html = f.read()
+                report_html = sanitize_report_html(report_html)
                 st.download_button(
                     "📥 Download Report",
                     data=report_html,

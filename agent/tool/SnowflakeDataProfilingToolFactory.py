@@ -1,3 +1,5 @@
+from typing import Any, Optional
+
 from agent.tool.SnowflakeDataProfilingTool import SnowflakeDataProfilingTool
 from agent.tool.QueryEngineFactory import get_backend_label
 from autogen_core.tools import FunctionTool
@@ -6,14 +8,26 @@ class SnowflakeDataProfilingToolFactory:
     """
     Factory class to create AutoGen FunctionTools for SnowflakeDataProfilingTool methods.
     """
-    def __init__(self, reports_dir: str = "ge_reports"):
+    def __init__(
+        self,
+        reports_dir: str = "ge_reports",
+        max_rows: Optional[int] = None,
+        query_engine: Optional[Any] = None,
+    ):
         """
         Initialize the factory with a SnowflakeDataProfilingTool instance.
         
         Args:
             reports_dir (str): Directory path for storing generated reports
+            max_rows (Optional[int]): Maximum rows to profile per run
+            query_engine (Optional[Any]): Optional shared query engine instance
         """
-        self.profiling_instance = SnowflakeDataProfilingTool(reports_dir=reports_dir)
+        kwargs: dict[str, Any] = {"reports_dir": reports_dir}
+        if max_rows is not None:
+            kwargs["max_rows"] = max_rows
+        if query_engine is not None:
+            kwargs["query_engine"] = query_engine
+        self.profiling_instance = SnowflakeDataProfilingTool(**kwargs)
 
     def create_profile_tool(self):
         """
