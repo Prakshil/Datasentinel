@@ -35,6 +35,7 @@ class DataAgent:
         query_engine: Optional[Any] = None,
         schema: Optional[dict[str, Any]] = None,
         max_result_rows: Optional[int] = None,
+        backend: Optional[str] = None,
     ):
         """
         Initialize DataAgent.
@@ -46,7 +47,9 @@ class DataAgent:
             query_engine: Optional pre-built SQL query engine for reuse
             schema: Optional pre-loaded/introspected schema dictionary
             max_result_rows: Optional cap on LLM-visible rows returned per query
+            backend: Optional backend override for dialect prompt rules
         """
+        self.backend = backend
         factory_kwargs: dict[str, Any] = {}
         if max_result_rows is not None:
             factory_kwargs["max_result_rows"] = max_result_rows
@@ -77,10 +80,11 @@ class DataAgent:
         )
 
     def _system_message(self) -> str:
+        backend_name = getattr(self, "backend", None)
         return build_data_agent_prompt(
             self.schema,
-            get_backend_label(),
-            get_sql_dialect_rules(),
+            get_backend_label(backend_name),
+            get_sql_dialect_rules(backend_name),
         )
 
     def _get_schema(self):

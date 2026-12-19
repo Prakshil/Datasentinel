@@ -56,35 +56,50 @@ def get_backend_name() -> str:
     return backend
 
 
-def get_backend_label() -> str:
-    """Return a human-readable backend name for prompts and logs."""
-    return BACKEND_LABELS[get_backend_name()]
-
-
-def get_sql_dialect_rules() -> list[str]:
-    """Return SQL rules for the configured backend."""
-    return list(DIALECT_RULES[get_backend_name()])
-
-
-def get_query_engine(backend: str | None = None) -> Any:
-    """Create the query engine for the selected backend."""
-    backend_name = (backend or get_backend_name()).strip().lower()
-    if backend_name == "postgresql":
-        backend_name = "postgres"
-    if backend_name not in SUPPORTED_BACKENDS:
+def _normalize_backend(raw_backend: str | None) -> str:
+    if raw_backend is None:
+        return get_backend_name()
+    backend = raw_backend.strip().lower()
+    if backend == "postgresql":
+        backend = "postgres"
+    if backend not in SUPPORTED_BACKENDS:
         raise ValueError(
-            f"Unsupported database backend {backend_name!r}. "
+            f"Unsupported database backend {backend!r}. "
             f"Expected one of: {', '.join(sorted(SUPPORTED_BACKENDS))}"
         )
+    return backend
+
+
+def get_backend_label(backend: str | None = None) -> str:
+    """Return a human-readable backend name for prompts and logs."""
+    return BACKEND_LABELS[_normalize_backend(backend)]
+
+
+def get_sql_dialect_rules(backend: str | None = None) -> list[str]:
+    """Return SQL rules for the configured backend."""
+    return list(DIALECT_RULES[_normalize_backend(backend)])
+
+
+def get_query_engine(backend: str | None = None, settings: Any = None) -> Any:
+    """Create the query engine for the selected backend and optional Settings."""
+    selected = backend or (getattr(settings, "db_backend", None) if settings is not None else None)
+    backend_name = _normalize_backend(selected)
 
     if backend_name == "duckdb":
         from agent.tool.DuckDBQueryEngine import DuckDBQueryEngine
 
+        if settings is not None and getattr(settings, "duckdb_path", None):
+            return DuckDBQueryEngine(db_path=settings.duckdb_path)
         return DuckDBQueryEngine()
 
     if backend_name == "postgres":
         from agent.tool.PostgresQueryEngine import PostgresQueryEngine
 
+        if settings is not None:
+            return PostgresQueryEngine(
+                dsn=getattr(settings, "postgres_dsn", None),
+                schema=getattr(settings, "postgres_schema", None),
+            )
         return PostgresQueryEngine()
 
     from agent.tool.SnowflakeQueryEngine import SnowflakeQueryEngine

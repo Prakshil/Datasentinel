@@ -165,6 +165,7 @@ Datasentinel/
 │   ├── alerts.py            # Slack/webhook & SMTP alerting
 │   ├── scheduler.py         # ScheduledMonitor (one-shot & interval loop)
 │   ├── remediation.py       # Guarded human-approved SQL remediation manager
+│   ├── upload_loader.py     # CSV & Parquet -> DuckDB ingestion helper
 │   ├── html_sanitizer.py    # XSS sanitization for generated HTML reports
 │   ├── PlannerAgent.py      # Creates SQL & profiling plans
 │   ├── DataAgent.py         # Executes SQL investigations
@@ -318,10 +319,10 @@ streamlit run streamlit_app.py
 
 Open your browser at `http://localhost:8501`. You'll see:
 
-1. A **text area** to describe your data quality goal in plain English.
-2. A **Run Analysis button** that triggers the 5-agent, 4-phase pipeline.
-3. **Phase cards and status logs** showing Planning → Investigation → Analysis → Reporting progress.
-4. A **summary panel** with issue counts, recommendation counts, and a download button for the HTML report.
+1. **Sidebar self-service configuration:** Upload a **CSV/Parquet** file straight into DuckDB, choose a SQL backend (`duckdb`, `postgres`, `snowflake`), enter an optional DSN/`TARGET_TABLE`, toggle multi-table checks, supply your own OpenRouter/OpenAI/Ollama API key + model for the session, and enable Slack/email alerts.
+2. **Goal input & controls:** Enter a plain-English data quality goal, click **`🚀 Run Analysis`**, or click **`🛑 Cancel Analysis`** mid-run.
+3. **Live phase cards & logs:** Streams Planning → Investigation → Analysis → Reporting progress without freezing the UI.
+4. **Summary, Run History & Extras:** Download or view saved HTML reports inline (`🗂️ Run History & Report Viewer`), inspect `📈 Historical Quality Trends`, trigger **`⏱️ Scheduled Monitor & Alerts`**, and preview/apply **`🛠️ Guarded SQL Remediation`** (when enabled).
 
 **Example goals to try:**
 - `"Check for missing values, duplicates, and anomalous booking amounts in the RIDEBOOKING table"`

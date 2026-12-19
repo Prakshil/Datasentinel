@@ -302,10 +302,19 @@ class Orchestrator:
         planner_kwargs: dict[str, Any] = {}
         summarizer_kwargs: dict[str, Any] = {"reports_dir": str(self.reports_dir)}
         report_kwargs: dict[str, Any] = {}
-        if self._model_client is not None:
-            planner_kwargs["model_client"] = self._model_client
-            summarizer_kwargs["model_client"] = self._model_client
-            report_kwargs["model_client"] = self._model_client
+        effective_model = (
+            self._model_client
+            if self._model_client is not None
+            else (
+                self._get_model_client()
+                if settings is not None and getattr(self.settings, "openai_api_key", None)
+                else None
+            )
+        )
+        if effective_model is not None:
+            planner_kwargs["model_client"] = effective_model
+            summarizer_kwargs["model_client"] = effective_model
+            report_kwargs["model_client"] = effective_model
         if self.schema is not None:
             planner_kwargs["schema"] = self.schema
             summarizer_kwargs["schema"] = self.schema
@@ -319,8 +328,9 @@ class Orchestrator:
     def _get_query_engine(self) -> Any:
         """Lazily obtain and reuse one SQL query engine across the workflow."""
         if self._query_engine is None:
-            backend = self.settings.db_backend if hasattr(self, "settings") else None
-            self._query_engine = get_query_engine(backend)
+            settings = getattr(self, "settings", None)
+            backend = settings.db_backend if settings is not None else None
+            self._query_engine = get_query_engine(backend, settings=settings)
         return self._query_engine
 
     def _get_model_client(self) -> Any:
@@ -376,6 +386,7 @@ class Orchestrator:
             kwargs["schema"] = self.schema
         if hasattr(self, "settings"):
             kwargs["max_result_rows"] = self.settings.query_max_result_rows
+            kwargs["backend"] = self.settings.db_backend
         return DataAgent(**kwargs).get_agent()
 
     def _create_profiling_agent(self):

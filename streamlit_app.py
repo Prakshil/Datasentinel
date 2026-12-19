@@ -16,15 +16,23 @@ from typing import Any, Dict, Optional
 
 import streamlit as st
 
+from agent.alerts import AlertDispatcher
 from agent.config import Settings
 from agent.history import QualityHistoryStore
 from agent.html_sanitizer import sanitize_report_html
 from agent.Orchestrator import Orchestrator
 from agent.remediation import RemediationManager, RemediationProposal
+from agent.scheduler import ScheduledMonitor
 from agent.tool.QueryEngineFactory import get_query_engine
+from agent.upload_loader import load_uploaded_file_to_duckdb
 
-_APP_SETTINGS = Settings.from_env(load_env=False)
+_APP_SETTINGS = Settings.from_env(load_env=True)
 DEFAULT_REPORTS_DIR = _APP_SETTINGS.reports_dir
+
+_LLM_PROVIDER_BASE_URLS = {
+    "OpenRouter": "https://openrouter.ai/api/v1",
+    "Ollama (Local)": "http://localhost:11434/v1",
+}
 
 
 # Page configuration
@@ -140,15 +148,21 @@ class WorkflowLogger:
 
 
 class StreamlitOrchestrator(Orchestrator):
-    """Extended Orchestrator with Streamlit logging capabilities."""
-    
+    """Extended Orchestrator with Streamlit logging, progress streaming, and cancellation."""
+
     def __init__(self, logger: WorkflowLogger, **kwargs):
         super().__init__(**kwargs)
         self.logger = logger
-    
-    async def run_analysis(self, goal: str) -> Dict[str, Any]:
-        """Override run_analysis to include Streamlit logging."""
-        results = {
+
+    async def run_analysis(
+        self,
+        goal: str,
+        progress_callback: Optional[Any] = None,
+        cancel_event: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Run 4-phase workflow with Streamlit logging, live callbacks, and cancel support."""
+        self._active_cancel_event = cancel_event
+        results: Dict[str, Any] = {
             "goal": goal,
             "plan": None,
             "investigation_results": None,
@@ -156,44 +170,77 @@ class StreamlitOrchestrator(Orchestrator):
             "analysis": None,
             "report": None,
             "phase_status": {phase: "pending" for phase in self.PHASES},
-            "success": False
+            "success": False,
+            "cancelled": False,
         }
-        
+
+        def _notify(phase: str, status: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+            if callable(progress_callback):
+                progress_callback(
+                    {
+                        "phase": phase,
+                        "status": status,
+                        "message": message,
+                        "details": details or {},
+                    }
+                )
+
+        def _mark_cancelled() -> Dict[str, Any]:
+            results["cancelled"] = True
+            results["success"] = False
+            results["error"] = "Cancelled by user"
+            for phase, st_val in list(results["phase_status"].items()):
+                if st_val != "success":
+                    results["phase_status"][phase] = "cancelled"
+            self.logger.log("Workflow cancelled by user", "error")
+            _notify("reporting", "error", "Workflow cancelled by user")
+            return results
+
         try:
             self.logger.log("Starting data quality analysis...", "info")
-            
+            if cancel_event is not None and cancel_event.is_set():
+                return _mark_cancelled()
+
             # Phase 1: Planning
             self.logger.log("Phase 1: Creating execution plan", "info")
             self.logger.update_phase_status("Phase 1: Planning", "running")
+            _notify("planning", "running", "Creating execution plan")
             plan = await self._run_planning_phase_logged(goal)
             results["plan"] = plan
-            
+
             results["phase_status"]["planning"] = self._output_status(plan)
             if plan:
-                self.logger.update_phase_status(
-                    "Phase 1: Planning", 
-                    "complete",
-                    {
-                        "query_tasks": len(plan.query_tasks),
-                        "profiling_tasks": len(plan.profiling_tasks)
-                    }
+                plan_details = {
+                    "query_tasks": len(plan.query_tasks),
+                    "profiling_tasks": len(plan.profiling_tasks),
+                }
+                self.logger.update_phase_status("Phase 1: Planning", "complete", plan_details)
+                msg = (
+                    f"Phase 1 complete - Created {len(plan.query_tasks)} query tasks "
+                    f"and {len(plan.profiling_tasks)} profiling tasks"
                 )
-                self.logger.log(f"Phase 1 complete - Created {len(plan.query_tasks)} query tasks and {len(plan.profiling_tasks)} profiling tasks", "success")
+                self.logger.log(msg, "success")
+                _notify("planning", "complete", msg, plan_details)
             else:
                 self.logger.update_phase_status("Phase 1: Planning", "error")
                 self.logger.log("Phase 1 failed - Could not create execution plan", "error")
+                _notify("planning", "error", "Planning failed")
                 for phase in self.PHASES[1:]:
                     results["phase_status"][phase] = "skipped"
                 results["error"] = "Workflow failed in phase(s): planning"
                 return results
-            
+
+            if cancel_event is not None and cancel_event.is_set():
+                return _mark_cancelled()
+
             # Phase 2: Investigation & Profiling
             self.logger.log("Phase 2: Running queries and profiling data", "info")
             self.logger.update_phase_status("Phase 2: Investigation", "running")
+            _notify("investigation", "running", "Running queries and profiling data")
             investigation_results, profiling_results = await self._run_investigation_phase_logged(plan)
             results["investigation_results"] = investigation_results
             results["profiling_results"] = profiling_results
-            
+
             investigation_count = len(investigation_results) if investigation_results else 0
             profiling_count = len(profiling_results) if profiling_results else 0
             results["phase_status"]["investigation"] = self._investigation_status(
@@ -202,50 +249,65 @@ class StreamlitOrchestrator(Orchestrator):
 
             details = {
                 "investigation_tasks": investigation_count,
-                "profiling_tasks": profiling_count
+                "profiling_tasks": profiling_count,
             }
             if results["phase_status"]["investigation"] == "success":
                 self.logger.update_phase_status("Phase 2: Investigation", "complete", details)
-                self.logger.log(f"Phase 2 complete - Executed {investigation_count} queries and generated {profiling_count} profiles", "success")
+                msg = f"Phase 2 complete - Executed {investigation_count} queries and generated {profiling_count} profiles"
+                self.logger.log(msg, "success")
+                _notify("investigation", "complete", msg, details)
             else:
                 self.logger.update_phase_status("Phase 2: Investigation", "error", details)
                 self.logger.log("Phase 2 failed - Expected investigation results are missing", "error")
-            
+                _notify("investigation", "error", "Investigation results missing", details)
+
+            if cancel_event is not None and cancel_event.is_set():
+                return _mark_cancelled()
+
             # Phase 3: Analysis & Summarization
             self.logger.log("Phase 3: Analyzing findings and identifying issues", "info")
             self.logger.update_phase_status("Phase 3: Analysis", "running")
+            _notify("analysis", "running", "Analyzing findings and identifying issues")
             analysis = await self._run_analysis_phase_logged(goal, plan, investigation_results, profiling_results)
             results["analysis"] = analysis
             results["phase_status"]["analysis"] = self._output_status(analysis)
 
             if analysis:
-                self.logger.update_phase_status(
-                    "Phase 3: Analysis",
-                    "complete",
-                    {
-                        "issues_found": len(analysis.issues),
-                        "recommendations": len(analysis.recommendations)
-                    }
-                )
-                self.logger.log(f"Phase 3 complete - Found {len(analysis.issues)} issues and created {len(analysis.recommendations)} recommendations", "success")
+                analysis_details = {
+                    "issues_found": len(analysis.issues),
+                    "recommendations": len(analysis.recommendations),
+                }
+                self.logger.update_phase_status("Phase 3: Analysis", "complete", analysis_details)
+                msg = f"Phase 3 complete - Found {len(analysis.issues)} issues and created {len(analysis.recommendations)} recommendations"
+                self.logger.log(msg, "success")
+                _notify("analysis", "complete", msg, analysis_details)
             else:
                 self.logger.update_phase_status("Phase 3: Analysis", "error")
                 self.logger.log("Phase 3 failed - Could not complete analysis", "error")
-            
+                _notify("analysis", "error", "Analysis failed")
+
+            if cancel_event is not None and cancel_event.is_set():
+                return _mark_cancelled()
+
             # Phase 4: Report Generation
             self.logger.log("Phase 4: Generating final report", "info")
             self.logger.update_phase_status("Phase 4: Reporting", "running")
+            _notify("reporting", "running", "Generating final report")
             report = await self._run_reporting_phase_logged(goal, plan, investigation_results, profiling_results, analysis)
             results["report"] = report
+            if getattr(self, "_last_report_path", None) is not None:
+                results["report_path"] = str(self._last_report_path)
             results["phase_status"]["reporting"] = self._output_status(report)
 
             if report:
                 self.logger.update_phase_status("Phase 4: Reporting", "complete")
                 self.logger.log("Phase 4 complete - Report generated successfully", "success")
+                _notify("reporting", "complete", "Report generated successfully")
             else:
                 self.logger.update_phase_status("Phase 4: Reporting", "error")
                 self.logger.log("Phase 4 failed - Could not generate report", "error")
-            
+                _notify("reporting", "error", "Reporting failed")
+
             results["success"] = self._workflow_success(results["phase_status"])
             if results["success"]:
                 self.logger.log("Analysis completed successfully!", "success")
@@ -255,11 +317,14 @@ class StreamlitOrchestrator(Orchestrator):
                 )
                 self.logger.log(results["error"], "error")
 
-            # Save successful and failed runs alike so the outcome is auditable.
+            if hasattr(self, "_record_run_history"):
+                self._record_run_history(results)
             self._save_results(results)
 
             return results
 
+        except asyncio.CancelledError:
+            return _mark_cancelled()
         except Exception as e:
             self.logger.log(f"Error: {str(e)}", "error")
             results["error"] = str(e)
@@ -539,6 +604,95 @@ def render_remediation_panel(
             st.error(f"Remediation blocked: {exc}")
 
 
+def build_session_settings(
+    base: Settings,
+    *,
+    db_backend: Optional[str] = None,
+    duckdb_path: Optional[str] = None,
+    postgres_dsn: Optional[str] = None,
+    postgres_schema: Optional[str] = None,
+    target_table: Optional[str] = None,
+    multi_table_enabled: Optional[bool] = None,
+    max_tables: Optional[int] = None,
+    llm_provider: Optional[str] = None,
+    openai_api_key: Optional[str] = None,
+    openai_base_url: Optional[str] = None,
+    openai_model: Optional[str] = None,
+    alert_webhook_url: Optional[str] = None,
+    alert_email_to: Optional[str] = None,
+    alert_score_drop_threshold: Optional[float] = None,
+    allow_remediation_execution: Optional[bool] = None,
+) -> Settings:
+    """Create a per-session ``Settings`` copy without mutating host ``os.environ``."""
+    updates: Dict[str, Any] = {}
+
+    if isinstance(db_backend, str) and db_backend.strip():
+        updates["db_backend"] = db_backend.strip().lower()
+    if isinstance(duckdb_path, str) and duckdb_path.strip():
+        updates["duckdb_path"] = duckdb_path.strip()
+    if isinstance(postgres_dsn, str) and postgres_dsn.strip():
+        updates["postgres_dsn"] = postgres_dsn.strip()
+    if isinstance(postgres_schema, str) and postgres_schema.strip():
+        updates["postgres_schema"] = postgres_schema.strip()
+    if isinstance(target_table, str):
+        cleaned_table = target_table.strip()
+        if cleaned_table:
+            updates["target_table"] = cleaned_table
+    if isinstance(multi_table_enabled, bool):
+        updates["multi_table_enabled"] = multi_table_enabled
+    if isinstance(max_tables, (int, float)) and not isinstance(max_tables, bool) and int(max_tables) >= 1:
+        updates["max_tables"] = int(max_tables)
+
+    if isinstance(llm_provider, str):
+        preset_url = _LLM_PROVIDER_BASE_URLS.get(llm_provider)
+        if preset_url and not (isinstance(openai_base_url, str) and openai_base_url.strip()):
+            updates["openai_base_url"] = preset_url
+        elif llm_provider == "OpenAI" and not (isinstance(openai_base_url, str) and openai_base_url.strip()):
+            updates["openai_base_url"] = None
+
+    if isinstance(openai_base_url, str) and openai_base_url.strip():
+        updates["openai_base_url"] = openai_base_url.strip()
+    if isinstance(openai_api_key, str) and openai_api_key.strip():
+        updates["openai_api_key"] = openai_api_key.strip()
+    if isinstance(openai_model, str) and openai_model.strip():
+        updates["openai_model"] = openai_model.strip()
+
+    if isinstance(alert_webhook_url, str) and alert_webhook_url.strip():
+        updates["alert_webhook_url"] = alert_webhook_url.strip()
+    if isinstance(alert_email_to, str) and alert_email_to.strip():
+        updates["alert_email_to"] = alert_email_to.strip()
+    if (
+        isinstance(alert_score_drop_threshold, (int, float))
+        and not isinstance(alert_score_drop_threshold, bool)
+        and float(alert_score_drop_threshold) >= 0.0
+    ):
+        updates["alert_score_drop_threshold"] = float(alert_score_drop_threshold)
+    if isinstance(allow_remediation_execution, bool):
+        updates["allow_remediation_execution"] = allow_remediation_execution
+
+    return base.model_copy(update=updates)
+
+
+def request_workflow_cancel(session_state: Any) -> bool:
+    """Signal cooperative cancellation on ``session_state.cancel_event`` if active."""
+    cancel_event = (
+        session_state.get("cancel_event")
+        if isinstance(session_state, dict)
+        else getattr(session_state, "cancel_event", None)
+    )
+    if cancel_event is not None and hasattr(cancel_event, "set"):
+        cancel_event.set()
+        return True
+    return False
+
+
+def _render_html_component(html_content: str, height: int = 520) -> None:
+    """Render sanitized HTML inside an embedded Streamlit iframe."""
+    import streamlit.components.v1 as components
+
+    components.html(html_content, height=height, scrolling=True)
+
+
 def list_saved_runs(reports_dir: Path | str) -> list[Dict[str, Any]]:
     """Return saved workflow run summaries sorted newest-first."""
     root = Path(reports_dir)
@@ -564,6 +718,165 @@ def list_saved_runs(reports_dir: Path | str) -> list[Dict[str, Any]]:
     return [item[1] for item in entries]
 
 
+def _resolve_saved_html_path(run_entry: Dict[str, Any], reports_dir: Path) -> Optional[Path]:
+    """Locate the HTML report file associated with a saved workflow run."""
+    raw_path = run_entry.get("_path")
+    if isinstance(raw_path, str) and raw_path:
+        bundle_html = Path(raw_path).parent / "data_quality_report.html"
+        if bundle_html.is_file():
+            return bundle_html
+
+    report_path = run_entry.get("report_path")
+    if isinstance(report_path, str) and report_path:
+        candidate = Path(report_path)
+        if candidate.is_file():
+            return candidate
+        rel_candidate = reports_dir / candidate.name
+        if rel_candidate.is_file():
+            return rel_candidate
+    return None
+
+
+def render_saved_runs_viewer(reports_dir: Path | str) -> None:
+    """Render saved workflow runs selector, metrics, HTML report viewer, and download."""
+    root = Path(reports_dir)
+    runs = list_saved_runs(root)
+    st.markdown("### 🗂️ Run History & Report Viewer")
+    if not runs:
+        st.info("No saved workflow runs found yet.")
+        return
+
+    selected_idx = st.selectbox(
+        "Select a saved run:",
+        options=list(range(len(runs))),
+        index=0,
+        format_func=lambda idx: (
+            f"{runs[idx].get('timestamp', 'unknown')} | "
+            f"{'✅' if runs[idx].get('success') else ('🛑' if runs[idx].get('cancelled') else '❌')} | "
+            f"score={runs[idx].get('quality_score', 'n/a')} | "
+            f"{str(runs[idx].get('goal', ''))[:60]}"
+        ),
+        key="saved_run_selector",
+    )
+    if not isinstance(selected_idx, int) or selected_idx < 0 or selected_idx >= len(runs):
+        return
+
+    chosen = runs[selected_idx]
+    cols = st.columns(3)
+    with cols[0]:
+        st.metric("Status", "SUCCESS" if chosen.get("success") else ("CANCELLED" if chosen.get("cancelled") else "FAILED"))
+    with cols[1]:
+        st.metric("Quality Score", chosen.get("quality_score", "n/a"))
+    with cols[2]:
+        analysis = chosen.get("analysis") or {}
+        issue_count = len(analysis.get("issues", [])) if isinstance(analysis, dict) else 0
+        st.metric("Issues Found", issue_count)
+
+    if chosen.get("phase_status"):
+        st.json({"run_id": chosen.get("run_id"), "phase_status": chosen.get("phase_status"), "phase_timings": chosen.get("phase_timings")})
+
+    if isinstance(analysis, dict) and analysis.get("summary"):
+        st.info(analysis["summary"])
+
+    html_path = _resolve_saved_html_path(chosen, root)
+    if html_path is not None:
+        sanitized_html = sanitize_report_html(html_path.read_text(encoding="utf-8"))
+        st.download_button(
+            "📥 Download Selected HTML Report",
+            data=sanitized_html,
+            file_name=f"{chosen.get('run_id') or html_path.stem}.html",
+            mime="text/html",
+            key="download_selected_saved_report",
+        )
+        if st.button("👁️ View Selected Report Inline", key="view_saved_report_btn"):
+            _render_html_component(sanitized_html, height=560)
+    else:
+        st.info("No HTML report artifact found for this run.")
+
+
+def render_scheduler_panel(settings: Settings) -> None:
+    """Render UI controls to trigger a monitored cycle (with alerts) or inspect cron usage."""
+    st.markdown("### ⏱️ Scheduled Monitor & Alerts")
+    sched_goal = st.text_input(
+        "Monitoring Goal",
+        value=f"Check data quality for {settings.target_table or 'configured tables'}",
+        key="sched_goal_input",
+    )
+    send_alerts = st.checkbox(
+        "Evaluate & send Slack/email alerts after check",
+        value=bool(settings.alert_webhook_url or settings.alert_email_to),
+        key="sched_send_alert",
+    )
+    interval_secs = st.number_input(
+        "CLI schedule interval (seconds)",
+        min_value=10,
+        max_value=86400,
+        value=900,
+        key="sched_interval_input",
+    )
+    st.code(
+        f"python WorkflowRunner.py --backend {settings.db_backend} "
+        f"--schedule-interval-seconds {int(interval_secs) if isinstance(interval_secs, (int, float)) else 900}"
+        f"{' --alert' if send_alerts else ''} --quiet",
+        language="bash",
+    )
+
+    if not isinstance(sched_goal, str) or not sched_goal.strip():
+        return
+
+    if st.button("▶️ Run Monitored Check Now", key="sched_run_once_btn"):
+        try:
+            async def _runner_adapter(
+                *,
+                goal: str,
+                reports_dir: str,
+                max_rounds: int,
+                enable_console: bool,
+                backend: Optional[str],
+                target_table: Optional[str],
+            ) -> Dict[str, Any]:
+                run_settings = settings.model_copy(
+                    update={
+                        "reports_dir": reports_dir,
+                        "max_rounds": max_rounds,
+                        **({"db_backend": backend} if backend else {}),
+                        **({"target_table": target_table} if target_table else {}),
+                    }
+                )
+                orch = Orchestrator(settings=run_settings, enable_console_output=enable_console)
+                return await orch.run_analysis(goal)
+
+            history_store = (
+                QualityHistoryStore(settings.history_db_path)
+                if settings.history_enabled
+                else None
+            )
+            monitor = ScheduledMonitor(
+                runner=_runner_adapter,
+                dispatcher=AlertDispatcher(settings),
+                history_store=history_store,
+            )
+            outcome = asyncio.run(
+                monitor.run_once(
+                    sched_goal.strip(),
+                    reports_dir=settings.reports_dir,
+                    max_rounds=settings.max_rounds,
+                    enable_console=False,
+                    backend=settings.db_backend,
+                    target_table=settings.target_table,
+                    send_alerts=bool(send_alerts),
+                )
+            )
+            alert_info = outcome.get("alert_result")
+            alert_note = f" | Alert dispatched: {alert_info}" if alert_info else ""
+            st.success(
+                f"Monitored run `{outcome.get('run_id')}` finished "
+                f"(success={outcome.get('success')}, score={outcome.get('quality_score', 'n/a')}){alert_note}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Monitored run failed: {exc}")
+
+
 class WorkflowRunnerThread(threading.Thread):
     """Run ``StreamlitOrchestrator`` in a background thread and stream progress events."""
 
@@ -577,6 +890,8 @@ class WorkflowRunnerThread(threading.Thread):
         max_rounds: int = 20,
         backend: Optional[str] = None,
         target_table: Optional[str] = None,
+        settings: Optional[Settings] = None,
+        alert_on_complete: bool = False,
     ) -> None:
         super().__init__(daemon=True)
         self.goal = goal
@@ -586,19 +901,24 @@ class WorkflowRunnerThread(threading.Thread):
         self.max_rounds = max_rounds
         self.backend = backend
         self.target_table = target_table
+        self.settings = settings
+        self.alert_on_complete = alert_on_complete
 
     def run(self) -> None:
         logger = WorkflowLogger()
-        overrides: Dict[str, Any] = {
-            "reports_dir": self.reports_dir,
-            "max_rounds": self.max_rounds,
-        }
-        if self.backend:
-            overrides["db_backend"] = self.backend
-        if self.target_table:
-            overrides["target_table"] = self.target_table
+        if self.settings is not None:
+            settings = self.settings
+        else:
+            overrides: Dict[str, Any] = {
+                "reports_dir": self.reports_dir,
+                "max_rounds": self.max_rounds,
+            }
+            if self.backend:
+                overrides["db_backend"] = self.backend
+            if self.target_table:
+                overrides["target_table"] = self.target_table
+            settings = Settings.from_env(load_env=False, **overrides)
 
-        settings = Settings.from_env(load_env=False, **overrides)
         orchestrator = StreamlitOrchestrator(
             logger=logger,
             settings=settings,
@@ -628,6 +948,13 @@ class WorkflowRunnerThread(threading.Thread):
 
         try:
             results = asyncio.run(_execute())
+            if self.alert_on_complete:
+                alert_outcome = AlertDispatcher(settings).maybe_alert(
+                    results,
+                    target_table=str(settings.target_table or ""),
+                )
+                if alert_outcome is not None:
+                    results["alert_result"] = alert_outcome
             self.event_queue.put({"type": "__done__", "results": results})
         except Exception as exc:  # noqa: BLE001
             import traceback
@@ -640,45 +967,248 @@ class WorkflowRunnerThread(threading.Thread):
             )
 
 
-async def run_workflow_async(goal: str, logger: WorkflowLogger):
+async def run_workflow_async(goal: str, logger: WorkflowLogger, settings: Optional[Settings] = None):
     """Run the workflow asynchronously."""
-    orchestrator = StreamlitOrchestrator(
-        logger=logger,
-        reports_dir=DEFAULT_REPORTS_DIR,
-        max_rounds=20,
-        enable_console_output=False  # Disable console output for Streamlit
-    )
-    
+    if settings is not None:
+        orchestrator = StreamlitOrchestrator(
+            logger=logger,
+            settings=settings,
+            enable_console_output=False,
+        )
+    else:
+        orchestrator = StreamlitOrchestrator(
+            logger=logger,
+            reports_dir=DEFAULT_REPORTS_DIR,
+            max_rounds=20,
+            enable_console_output=False,
+        )
+
     results = await orchestrator.run_analysis(goal)
     return results
 
 
+def render_sidebar_settings(base_settings: Settings, reports_dir: Path) -> tuple[Settings, bool]:
+    """Render sidebar self-service configuration (dataset upload, backend, LLM, alerts)."""
+    uploaded_db_path: Optional[str] = None
+    uploaded_table: Optional[str] = None
+
+    st.markdown("## ⚙️ Connection & Data")
+    uploaded = st.file_uploader(
+        "Upload CSV or Parquet dataset",
+        type=["csv", "parquet"],
+        key="uploaded_dataset",
+    )
+    custom_upload_name = st.text_input(
+        "Uploaded Table Name (optional)",
+        value="",
+        key="uploaded_table_name",
+    )
+    if uploaded is not None and hasattr(uploaded, "getvalue") and hasattr(uploaded, "name"):
+        raw_name = getattr(uploaded, "name", "")
+        if isinstance(raw_name, str) and raw_name:
+            try:
+                raw_bytes = uploaded.getvalue()
+                if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                    target_duck = reports_dir / "uploads" / "session_uploads.duckdb"
+                    tbl_override = (
+                        custom_upload_name.strip()
+                        if isinstance(custom_upload_name, str) and custom_upload_name.strip()
+                        else None
+                    )
+                    info = load_uploaded_file_to_duckdb(
+                        bytes(raw_bytes),
+                        raw_name,
+                        target_duck,
+                        table_name=tbl_override,
+                    )
+                    uploaded_db_path = info["db_path"]
+                    uploaded_table = info["table_name"]
+                    st.success(
+                        f"Loaded `{uploaded_table}` ({info['row_count']} rows, {len(info['columns'])} cols)"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Upload failed: {exc}")
+
+    backend_choices = ["duckdb", "postgres", "snowflake"]
+    default_backend_idx = (
+        backend_choices.index(base_settings.db_backend)
+        if base_settings.db_backend in backend_choices
+        else 0
+    )
+    selected_backend = st.selectbox(
+        "SQL Backend",
+        options=backend_choices,
+        index=default_backend_idx,
+        key="sidebar_backend",
+    )
+    effective_backend = (
+        "duckdb"
+        if uploaded_db_path
+        else (selected_backend if isinstance(selected_backend, str) else base_settings.db_backend)
+    )
+
+    duck_path_input: Optional[str] = None
+    pg_dsn_input: Optional[str] = None
+    pg_schema_input: Optional[str] = None
+    if effective_backend == "duckdb":
+        duck_path_input = st.text_input(
+            "DuckDB Path",
+            value=uploaded_db_path or base_settings.duckdb_path,
+            key="sidebar_duckdb_path",
+        )
+    elif effective_backend == "postgres":
+        pg_dsn_input = st.text_input(
+            "PostgreSQL DSN (optional override)",
+            value="",
+            type="password",
+            key="sidebar_postgres_dsn",
+        )
+        pg_schema_input = st.text_input(
+            "PostgreSQL Schema",
+            value=base_settings.postgres_schema,
+            key="sidebar_postgres_schema",
+        )
+
+    target_table_input = st.text_input(
+        "Target Table (blank = auto-detect)",
+        value=uploaded_table or (base_settings.target_table or ""),
+        key="sidebar_target_table",
+    )
+    multi_table_input = st.checkbox(
+        "Enable multi-table checks",
+        value=base_settings.multi_table_enabled,
+        key="sidebar_multi_table",
+    )
+    max_tables_input = st.number_input(
+        "Max tables to introspect",
+        min_value=1,
+        max_value=50,
+        value=base_settings.max_tables,
+        key="sidebar_max_tables",
+    )
+
+    st.markdown("---")
+    st.markdown("## 🤖 LLM Provider")
+    provider_input = st.selectbox(
+        "Provider Preset",
+        options=["Use Host Environment", "OpenRouter", "OpenAI", "Ollama (Local)", "Custom"],
+        index=0,
+        key="sidebar_llm_provider",
+    )
+    api_key_input = st.text_input(
+        "API Key (session-only override)",
+        value="",
+        type="password",
+        key="sidebar_api_key",
+    )
+    base_url_input = st.text_input(
+        "Base URL (optional)",
+        value="",
+        key="sidebar_base_url",
+    )
+    model_input = st.text_input(
+        "Model ID (optional)",
+        value=base_settings.openai_model,
+        key="sidebar_model_id",
+    )
+
+    st.markdown("---")
+    st.markdown("## 🔔 Alerts")
+    alert_on_complete = st.checkbox(
+        "Send Slack/email alerts on issues/failures",
+        value=False,
+        key="sidebar_alert_enabled",
+    )
+    webhook_input = st.text_input(
+        "Webhook URL (optional)",
+        value="",
+        type="password",
+        key="sidebar_webhook_url",
+    )
+    email_to_input = st.text_input(
+        "Alert Email(s) (comma-separated)",
+        value="",
+        key="sidebar_email_to",
+    )
+
+    st.markdown("---")
+    st.markdown("## ℹ️ About")
+    st.markdown("""
+    **Phase 1:** Planning → **Phase 2:** Investigation → **Phase 3:** Analysis → **Phase 4:** Reporting
+    """)
+
+    session_settings = build_session_settings(
+        base_settings,
+        db_backend=effective_backend,
+        duckdb_path=uploaded_db_path or duck_path_input,
+        postgres_dsn=pg_dsn_input,
+        postgres_schema=pg_schema_input,
+        target_table=uploaded_table or target_table_input,
+        multi_table_enabled=multi_table_input,
+        max_tables=max_tables_input,
+        llm_provider=provider_input,
+        openai_api_key=api_key_input,
+        openai_base_url=base_url_input,
+        openai_model=model_input,
+        alert_webhook_url=webhook_input,
+        alert_email_to=email_to_input,
+    )
+    return session_settings, bool(alert_on_complete is True)
+
+
+def _render_workflow_summary(results: Dict[str, Any], reports_dir: Path) -> None:
+    """Render completion summary, metrics, Executive Summary, and HTML path."""
+    if results.get("cancelled"):
+        st.warning("🛑 Workflow cancelled before completion.")
+        return
+
+    if results.get("success"):
+        st.markdown("---")
+        st.success("✅ Workflow completed successfully!")
+
+        if results.get("analysis"):
+            analysis = results["analysis"]
+            st.markdown("---")
+            st.markdown("### 📋 Summary")
+
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("Issues Found", len(analysis.issues) if hasattr(analysis, "issues") else 0)
+            with col2:
+                st.metric("Recommendations", len(analysis.recommendations) if hasattr(analysis, "recommendations") else 0)
+            with col3:
+                st.metric("Follow-up Queries", len(analysis.required_followup_queries) if hasattr(analysis, "required_followup_queries") else 0)
+
+            if hasattr(analysis, "summary"):
+                st.markdown("#### Executive Summary")
+                st.info(analysis.summary)
+
+        if results.get("report"):
+            html_reports = sorted(
+                reports_dir.glob("data_quality_report_*.html"),
+                key=lambda x: x.stat().st_mtime,
+                reverse=True,
+            )
+            if html_reports:
+                st.markdown("---")
+                st.markdown("### 📄 Generated Reports")
+                st.success(f"Report saved to: `{html_reports[0]}`")
+    else:
+        st.error(f"❌ Workflow failed: {results.get('error', 'Unknown error')}")
+        if results.get("traceback"):
+            with st.expander("View Error Details"):
+                st.code(results["traceback"])
+
+    if results.get("alert_result"):
+        st.info(f"Alert status: {results['alert_result']}")
+
+
 def main():
     """Main Streamlit app."""
-    
-    # Header
+
     st.markdown('<p class="main-header">🛡️ DataSentinel</p>', unsafe_allow_html=True)
     st.markdown('<p class="sub-header">Multi-Agent Data Quality Analysis Platform</p>', unsafe_allow_html=True)
-    
-    # Sidebar
-    with st.sidebar:
-        st.markdown("## ℹ️ About")
-        st.markdown("""
-        DataSentinel uses a multi-agent system to perform comprehensive data quality analysis:
-        
-        **Phase 1: Planning**  
-        Creates an execution plan with query and profiling tasks
-        
-        **Phase 2: Investigation**  
-        Executes queries and generates statistical profiles
-        
-        **Phase 3: Analysis**  
-        Synthesizes findings and identifies issues
-        
-        **Phase 4: Reporting**  
-        Generates a professional HTML report
-        """)
-        
+
     # Initialize session state
     if "workflow_running" not in st.session_state:
         st.session_state.workflow_running = False
@@ -686,22 +1216,31 @@ def main():
         st.session_state.logger = None
     if "results" not in st.session_state:
         st.session_state.results = None
-    
+    if "runner_thread" not in st.session_state:
+        st.session_state.runner_thread = None
+    if "event_queue" not in st.session_state:
+        st.session_state.event_queue = None
+    if "cancel_event" not in st.session_state:
+        st.session_state.cancel_event = None
+
+    reports_dir = Path(DEFAULT_REPORTS_DIR)
+    with st.sidebar:
+        session_settings, alert_on_complete = render_sidebar_settings(_APP_SETTINGS, reports_dir)
+
     # Main content area
     col1, col2 = st.columns([2, 1])
-    
+
     with col1:
         st.markdown("### 🎯 Data Quality Goal")
         goal = st.text_area(
             "Enter your data quality analysis goal:",
             height=100,
             placeholder="Example: Analyze missing values in the RIDEBOOKING table and assess data quality",
-            key="goal_input"
+            key="goal_input",
         )
-    
+
     with col2:
         st.markdown("### 📊 Quick Stats")
-        reports_dir = Path(DEFAULT_REPORTS_DIR)
         if reports_dir.exists():
             html_reports = list(reports_dir.glob("*.html"))
             json_reports = list(reports_dir.glob("*.json"))
@@ -710,182 +1249,175 @@ def main():
         else:
             st.metric("HTML Reports", 0)
             st.metric("JSON Reports", 0)
-    
-    # Run button
+
+    # Run / Cancel / Download buttons
     st.markdown("---")
-    
     col_btn1, col_btn2, col_btn3 = st.columns([1, 1, 2])
-    
+
     with col_btn1:
-        run_button = st.button("🚀 Run Analysis", disabled=st.session_state.workflow_running or not goal, use_container_width=True)
-    
+        run_button = st.button(
+            "🚀 Run Analysis",
+            disabled=bool(st.session_state.workflow_running) or not goal,
+            use_container_width=True,
+            key="run_analysis_btn",
+        )
+
     with col_btn2:
-        if st.session_state.results and st.session_state.results.get("report"):
-            # Find the latest HTML report
-            reports_dir = Path(DEFAULT_REPORTS_DIR)
-            html_reports = sorted(reports_dir.glob("data_quality_report_*.html"), key=lambda x: x.stat().st_mtime, reverse=True)
+        cancel_clicked = False
+        if bool(st.session_state.workflow_running):
+            cancel_clicked = bool(
+                st.button(
+                    "🛑 Cancel Analysis",
+                    use_container_width=True,
+                    key="cancel_analysis_btn",
+                )
+            )
+        elif st.session_state.results and st.session_state.results.get("report"):
+            html_reports = sorted(
+                reports_dir.glob("data_quality_report_*.html"),
+                key=lambda x: x.stat().st_mtime,
+                reverse=True,
+            )
             if html_reports:
                 report_path = html_reports[0]
-                with open(report_path, 'r', encoding='utf-8') as f:
-                    report_html = f.read()
-                report_html = sanitize_report_html(report_html)
+                report_html = sanitize_report_html(report_path.read_text(encoding="utf-8"))
                 st.download_button(
                     "📥 Download Report",
                     data=report_html,
                     file_name=report_path.name,
                     mime="text/html",
-                    use_container_width=True
+                    use_container_width=True,
                 )
-    
-    # Handle workflow execution
-    if run_button and goal:
+
+    if cancel_clicked and bool(st.session_state.workflow_running):
+        request_workflow_cancel(st.session_state)
+
+    # Start a new workflow execution
+    if run_button and goal and not bool(st.session_state.workflow_running):
         st.session_state.workflow_running = True
         st.session_state.logger = WorkflowLogger()
         st.session_state.results = None
-        
-        # Display workflow status section immediately
-        st.markdown("## 📊 Workflow Progress")
-        
-        # Use st.status for expandable live progress tracking
-        with st.status("Running data quality analysis...", expanded=True) as status:
-            st.write("🔄 Starting workflow...")
-            phase_placeholder = st.empty()
-            log_placeholder = st.empty()
 
-            # Run the workflow via background thread + queue (supports live updates & cancel)
-            try:
-                if getattr(asyncio.run, "__module__", "") != "asyncio.runners":
-                    # Preserves direct asyncio.run patching in unit tests.
-                    results = asyncio.run(run_workflow_async(goal, st.session_state.logger))
-                else:
-                    event_queue: queue.Queue = queue.Queue()
-                    cancel_event = threading.Event()
-                    runner = WorkflowRunnerThread(
-                        goal=goal,
-                        event_queue=event_queue,
-                        cancel_event=cancel_event,
-                        reports_dir=DEFAULT_REPORTS_DIR,
-                        max_rounds=20,
+        if getattr(asyncio.run, "__module__", "") != "asyncio.runners":
+            # Preserves synchronous asyncio.run patching in unit tests.
+            st.markdown("## 📊 Workflow Progress")
+            with st.status("Running data quality analysis...", expanded=True) as status:
+                st.write("🔄 Starting workflow...")
+                try:
+                    results = asyncio.run(
+                        run_workflow_async(goal, st.session_state.logger, settings=session_settings)
                     )
-                    runner.start()
-                    results = None
-                    while runner.is_alive() or not event_queue.empty():
-                        done = drain_progress_queue(event_queue, st.session_state.logger)
-                        if done is not None:
-                            results = done
-                        with phase_placeholder.container():
-                            ps, pd_details = st.session_state.logger.get_phase_status()
-                            for p_name, p_status in ps.items():
-                                render_phase_card(p_name, p_status, pd_details.get(p_name, {}))
-                        with log_placeholder.container():
-                            render_logs(st.session_state.logger.get_logs())
-                        if runner.is_alive():
-                            time.sleep(0.15)
-                    runner.join(timeout=1)
-                    if results is None:
-                        results = {"goal": goal, "success": False, "error": "Workflow ended without results"}
+                    st.session_state.results = results
+                    if results.get("success"):
+                        status.update(label="✅ Analysis complete!", state="complete", expanded=True)
+                    else:
+                        status.update(label="❌ Analysis failed", state="error", expanded=True)
+                except Exception as e:
+                    status.update(label="❌ Analysis failed", state="error", expanded=True)
+                    st.error(f"Error: {str(e)}")
+                    import traceback
+                    with st.expander("View Error Details"):
+                        st.code(traceback.format_exc())
+                    st.session_state.workflow_running = False
+                    st.stop()
 
-                st.session_state.results = results
+            st.markdown("---")
+            st.markdown("## 📊 Workflow Status")
+            phase_status, phase_details = st.session_state.logger.get_phase_status()
+            for phase_name, status_val in phase_status.items():
+                render_phase_card(phase_name, status_val, phase_details.get(phase_name, {}))
+            st.markdown("---")
+            render_logs(st.session_state.logger.get_logs())
+            try:
+                _render_workflow_summary(results, reports_dir)
+            finally:
+                st.session_state.workflow_running = False
+        else:
+            event_queue: queue.Queue = queue.Queue()
+            cancel_event = threading.Event()
+            runner = WorkflowRunnerThread(
+                goal=goal,
+                event_queue=event_queue,
+                cancel_event=cancel_event,
+                settings=session_settings,
+                alert_on_complete=alert_on_complete,
+            )
+            runner.start()
+            st.session_state.runner_thread = runner
+            st.session_state.event_queue = event_queue
+            st.session_state.cancel_event = cancel_event
+            if hasattr(st, "rerun"):
+                st.rerun()
 
-                # Show the real outcome: a workflow that completed without raising
-                # may still have failed one of its phases.
-                if results.get("success"):
+    # Active background workflow polling across Streamlit reruns (enables live Cancel button)
+    elif bool(st.session_state.workflow_running) and st.session_state.runner_thread is not None:
+        runner = st.session_state.runner_thread
+        event_queue = st.session_state.event_queue
+        logger = st.session_state.logger or WorkflowLogger()
+        done_results = drain_progress_queue(event_queue, logger)
+
+        st.markdown("## 📊 Workflow Progress")
+        with st.status("Running data quality analysis...", expanded=True) as status:
+            ps, pd_details = logger.get_phase_status()
+            for p_name, p_status in ps.items():
+                render_phase_card(p_name, p_status, pd_details.get(p_name, {}))
+            render_logs(logger.get_logs())
+
+            if done_results is not None or not runner.is_alive():
+                runner.join(timeout=1)
+                done_results = done_results or drain_progress_queue(event_queue, logger) or {
+                    "goal": goal,
+                    "success": False,
+                    "error": "Workflow ended without results",
+                }
+                st.session_state.results = done_results
+                st.session_state.workflow_running = False
+                st.session_state.runner_thread = None
+                if done_results.get("cancelled"):
+                    status.update(label="🛑 Analysis cancelled", state="error", expanded=True)
+                elif done_results.get("success"):
                     status.update(label="✅ Analysis complete!", state="complete", expanded=True)
                 else:
                     status.update(label="❌ Analysis failed", state="error", expanded=True)
-            
-            except Exception as e:
-                status.update(label="❌ Analysis failed", state="error", expanded=True)
-                st.error(f"Error: {str(e)}")
-                import traceback
-                with st.expander("View Error Details"):
-                    st.code(traceback.format_exc())
-                st.session_state.workflow_running = False
-                st.stop()
-        
-        # Display phase cards after completion
-        st.markdown("---")
-        st.markdown("## 📊 Workflow Status")
-        
-        phase_status, phase_details = st.session_state.logger.get_phase_status()
-        for phase_name, status_val in phase_status.items():
-            render_phase_card(phase_name, status_val, phase_details.get(phase_name, {}))
-        
-        # Display logs after completion
-        st.markdown("---")
-        render_logs(st.session_state.logger.get_logs())
-        
-        # Show success message and summary
-        try:
-            if results.get("success"):
-                st.markdown("---")
-                st.success("✅ Workflow completed successfully!")
-                
-                # Display summary
-                if results.get("analysis"):
-                    analysis = results["analysis"]
-                    st.markdown("---")
-                    st.markdown("### 📋 Summary")
-                    
-                    col1, col2, col3 = st.columns(3)
-                    with col1:
-                        st.metric("Issues Found", len(analysis.issues) if hasattr(analysis, 'issues') else 0)
-                    with col2:
-                        st.metric("Recommendations", len(analysis.recommendations) if hasattr(analysis, 'recommendations') else 0)
-                    with col3:
-                        st.metric("Follow-up Queries", len(analysis.required_followup_queries) if hasattr(analysis, 'required_followup_queries') else 0)
-                    
-                    if hasattr(analysis, 'summary'):
-                        st.markdown("#### Executive Summary")
-                        st.info(analysis.summary)
-                
-                # Show report location
-                if results.get("report"):
-                    reports_dir = Path(DEFAULT_REPORTS_DIR)
-                    html_reports = sorted(reports_dir.glob("data_quality_report_*.html"), key=lambda x: x.stat().st_mtime, reverse=True)
-                    if html_reports:
-                        st.markdown("---")
-                        st.markdown("### 📄 Generated Reports")
-                        st.success(f"Report saved to: `{html_reports[0]}`")
+                _render_workflow_summary(done_results, reports_dir)
             else:
-                st.error(f"❌ Workflow failed: {results.get('error', 'Unknown error')}")
-                if results.get('traceback'):
-                    with st.expander("View Error Details"):
-                        st.code(results['traceback'])
-        
-        except Exception as e:
-            st.error(f"❌ Unexpected error: {str(e)}")
-            import traceback
-            with st.expander("View Error Details"):
-                st.code(traceback.format_exc())
-        
-        finally:
-            st.session_state.workflow_running = False
-    
+                time.sleep(0.25)
+                if hasattr(st, "rerun"):
+                    st.rerun()
+
     # Display existing results if available
     elif st.session_state.logger:
         phase_status, phase_details = st.session_state.logger.get_phase_status()
-        
+
         st.markdown("## 📊 Workflow Status")
         for phase_name, status in phase_status.items():
             render_phase_card(phase_name, status, phase_details.get(phase_name, {}))
-        
+
         st.markdown("---")
         render_logs(st.session_state.logger.get_logs())
+        if st.session_state.results:
+            _render_workflow_summary(st.session_state.results, reports_dir)
 
-    history_path = Path(Settings.from_env(load_env=False).history_db_path)
-    if history_path.exists() and hasattr(st, "expander"):
-        try:
-            history_runs = QualityHistoryStore(history_path).list_runs(limit=15)
-            if history_runs:
-                with st.expander("📈 Historical Quality Trends", expanded=False):
-                    render_quality_trends(history_runs)
-        except Exception:
-            pass
+    if hasattr(st, "expander"):
+        if list_saved_runs(reports_dir):
+            with st.expander("🗂️ Run History & Report Viewer", expanded=False):
+                render_saved_runs_viewer(reports_dir)
 
-    if hasattr(st, "expander") and hasattr(st, "text_input"):
-        with st.expander("🛠️ Guarded SQL Remediation", expanded=False):
-            render_remediation_panel()
+        history_path = Path(session_settings.history_db_path)
+        if history_path.exists():
+            try:
+                history_runs = QualityHistoryStore(history_path).list_runs(limit=15)
+                if history_runs:
+                    with st.expander("📈 Historical Quality Trends", expanded=False):
+                        render_quality_trends(history_runs)
+            except Exception:
+                pass
+
+        if hasattr(st, "text_input"):
+            with st.expander("⏱️ Scheduled Monitor & Alerts", expanded=False):
+                render_scheduler_panel(session_settings)
+            with st.expander("🛠️ Guarded SQL Remediation", expanded=False):
+                render_remediation_panel(settings=session_settings)
 
     # Footer
     st.markdown("---")
