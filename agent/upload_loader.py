@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 from pathlib import Path
@@ -10,8 +11,20 @@ from typing import Any, Optional
 import duckdb
 import pandas as pd
 
+from agent.tool.DuckDBQueryEngine import _get_path_lock
+
 _NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
 _SUPPORTED_SUFFIXES = {".csv", ".parquet"}
+
+
+def compute_upload_signature(
+    filename: str,
+    file_bytes: bytes,
+    table_name: Optional[str] = None,
+) -> str:
+    """Compute a deterministic signature for deduplicating Streamlit reruns."""
+    digest = hashlib.sha256(file_bytes).hexdigest()
+    return f"{filename}:{table_name or ''}:{digest}"
 
 
 def sanitize_table_name(raw_name: str) -> str:
@@ -54,18 +67,19 @@ def load_uploaded_file_to_duckdb(
     target_path = Path(db_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
-    conn = duckdb.connect(str(target_path))
-    try:
-        conn.register("uploaded_df", df)
-        conn.execute(
-            f'CREATE OR REPLACE TABLE "{safe_table}" AS SELECT * FROM uploaded_df'
-        )
-    finally:
+    with _get_path_lock(target_path):
+        conn = duckdb.connect(str(target_path))
         try:
-            conn.unregister("uploaded_df")
-        except Exception:  # noqa: BLE001
-            pass
-        conn.close()
+            conn.register("uploaded_df", df)
+            conn.execute(
+                f'CREATE OR REPLACE TABLE "{safe_table}" AS SELECT * FROM uploaded_df'
+            )
+        finally:
+            try:
+                conn.unregister("uploaded_df")
+            except Exception:  # noqa: BLE001
+                pass
+            conn.close()
 
     return {
         "success": True,

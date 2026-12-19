@@ -24,6 +24,7 @@ DIALECT_RULES = {
     "duckdb": [
         "TRY_CAST is available; use it for text columns that may contain 'null'.",
         "Quote mixed-case column names with double quotes.",
+        "Never use DuckDB reserved SQL keywords (such as column, table, unpivot, pivot, date, order, group, select) as unquoted CTE names or column aliases; use safe aliases like col_name or unpivoted.",
         "Use LIMIT to sample results.",
     ],
     "snowflake": [

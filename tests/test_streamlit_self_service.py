@@ -339,3 +339,67 @@ def test_render_scheduler_panel_runs_monitored_once_cycle(mocker, tmp_path, monk
     assert len(calls) == 1
     assert calls[0]["send_alerts"] is True
     assert any("sched-ui-1" in m for m in messages)
+
+
+def test_sidebar_does_not_reingest_identical_uploaded_file_across_reruns(mocker, tmp_path, monkeypatch):
+    import streamlit_app
+
+    class SessionState(dict):
+        def __getattr__(self, key):
+            return self[key]
+
+        def __setattr__(self, key, value):
+            self[key] = value
+
+    class FakeUploadedFile:
+        name = "cafe.csv"
+
+        def getvalue(self):
+            return b"id,amt\n1,10\n"
+
+    class FakeSt:
+        session_state = SessionState(workflow_running=False)
+
+        def markdown(self, *args, **kwargs):
+            pass
+
+        def file_uploader(self, *args, **kwargs):
+            return FakeUploadedFile()
+
+        def text_input(self, label, value="", **kwargs):
+            return value
+
+        def selectbox(self, label, options, index=0, **kwargs):
+            return options[index]
+
+        def checkbox(self, label, value=False, **kwargs):
+            return value
+
+        def number_input(self, label, value=1, **kwargs):
+            return value
+
+        def success(self, *args, **kwargs):
+            pass
+
+        def error(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(streamlit_app, "st", FakeSt())
+    spy_loader = mocker.spy(streamlit_app, "load_uploaded_file_to_duckdb")
+    base = Settings.from_env(load_env=False, reports_dir=str(tmp_path))
+
+    s1, _ = streamlit_app.render_sidebar_settings(base, tmp_path)
+    s2, _ = streamlit_app.render_sidebar_settings(base, tmp_path)
+
+    assert spy_loader.call_count == 1
+    assert s1.target_table == "cafe"
+    assert s2.target_table == "cafe"
+    assert s1.duckdb_path == s2.duckdb_path
+
+
+def test_duckdb_dialect_rules_warn_against_reserved_keywords():
+    from agent.tool.QueryEngineFactory import get_sql_dialect_rules
+
+    rules_text = " ".join(get_sql_dialect_rules("duckdb")).lower()
+    assert "unpivot" in rules_text
+    assert "column" in rules_text

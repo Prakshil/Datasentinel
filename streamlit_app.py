@@ -24,7 +24,7 @@ from agent.Orchestrator import Orchestrator
 from agent.remediation import RemediationManager, RemediationProposal
 from agent.scheduler import ScheduledMonitor
 from agent.tool.QueryEngineFactory import get_query_engine
-from agent.upload_loader import load_uploaded_file_to_duckdb
+from agent.upload_loader import compute_upload_signature, load_uploaded_file_to_duckdb
 
 _APP_SETTINGS = Settings.from_env(load_env=True)
 DEFAULT_REPORTS_DIR = _APP_SETTINGS.reports_dir
@@ -108,7 +108,7 @@ class WorkflowLogger:
             "Phase 3: Analysis": "pending",
             "Phase 4: Reporting": "pending"
         }
-        self.phase_details = {
+        self.phase_details: Dict[str, Dict[str, Any]] = {
             "Phase 1: Planning": {},
             "Phase 2: Investigation": {},
             "Phase 3: Analysis": {},
@@ -129,7 +129,9 @@ class WorkflowLogger:
         if self.update_callback:
             self.update_callback()
     
-    def update_phase_status(self, phase: str, status: str, details: Dict[str, Any] = None):
+    def update_phase_status(
+        self, phase: str, status: str, details: Optional[Dict[str, Any]] = None
+    ):
         """Update the status of a phase."""
         self.phase_status[phase] = status
         if details:
@@ -154,186 +156,85 @@ class StreamlitOrchestrator(Orchestrator):
         super().__init__(**kwargs)
         self.logger = logger
 
+    @staticmethod
+    def _apply_progress_event(logger: WorkflowLogger, event: Dict[str, Any]) -> None:
+        """Mirror a base-workflow progress event into the Streamlit logger."""
+        phase_label = _PHASE_LABEL_MAP.get(str(event.get("phase", "")), str(event.get("phase", "")))
+        status = str(event.get("status", "info"))
+        details = event.get("details") or {}
+
+        if phase_label in logger.phase_status:
+            mapped_status = "error" if status in {"error", "failed", "cancelled"} else status
+            logger.update_phase_status(
+                phase_label,
+                mapped_status,
+                details if isinstance(details, dict) else {},
+            )
+
+        message = str(event.get("message") or "")
+        if message:
+            log_level = (
+                "success"
+                if status == "complete"
+                else ("error" if status in {"error", "failed", "cancelled"} else "info")
+            )
+            logger.log(message, log_level)
+
+    async def _run_planning_phase(self, goal: str):
+        """Route the shared workflow's planning call through Streamlit logging."""
+        return await self._run_planning_phase_logged(goal)
+
+    async def _run_investigation_phase(self, plan):
+        """Route the shared workflow's investigation call through Streamlit logging."""
+        return await self._run_investigation_phase_logged(plan)
+
+    async def _run_analysis_phase(self, goal, plan, investigation_results, profiling_results):
+        """Route the shared workflow's analysis call through Streamlit logging."""
+        return await self._run_analysis_phase_logged(
+            goal, plan, investigation_results, profiling_results
+        )
+
+    async def _run_reporting_phase(
+        self, goal, plan, investigation_results, profiling_results, analysis
+    ):
+        """Route the shared workflow's reporting call through Streamlit logging."""
+        return await self._run_reporting_phase_logged(
+            goal, plan, investigation_results, profiling_results, analysis
+        )
+
     async def run_analysis(
         self,
         goal: str,
         progress_callback: Optional[Any] = None,
         cancel_event: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Run 4-phase workflow with Streamlit logging, live callbacks, and cancel support."""
+        """Run the shared workflow, forwarding progress into the Streamlit logger."""
         self._active_cancel_event = cancel_event
-        results: Dict[str, Any] = {
-            "goal": goal,
-            "plan": None,
-            "investigation_results": None,
-            "profiling_results": None,
-            "analysis": None,
-            "report": None,
-            "phase_status": {phase: "pending" for phase in self.PHASES},
-            "success": False,
-            "cancelled": False,
-        }
 
-        def _notify(phase: str, status: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+        def _forward_progress(event: Dict[str, Any]) -> None:
+            self._apply_progress_event(self.logger, event)
             if callable(progress_callback):
-                progress_callback(
-                    {
-                        "phase": phase,
-                        "status": status,
-                        "message": message,
-                        "details": details or {},
-                    }
-                )
+                progress_callback(event)
 
-        def _mark_cancelled() -> Dict[str, Any]:
-            results["cancelled"] = True
-            results["success"] = False
-            results["error"] = "Cancelled by user"
-            for phase, st_val in list(results["phase_status"].items()):
-                if st_val != "success":
-                    results["phase_status"][phase] = "cancelled"
-            self.logger.log("Workflow cancelled by user", "error")
-            _notify("reporting", "error", "Workflow cancelled by user")
-            return results
-
+        self.logger.log("Starting data quality analysis...", "info")
         try:
-            self.logger.log("Starting data quality analysis...", "info")
-            if cancel_event is not None and cancel_event.is_set():
-                return _mark_cancelled()
-
-            # Phase 1: Planning
-            self.logger.log("Phase 1: Creating execution plan", "info")
-            self.logger.update_phase_status("Phase 1: Planning", "running")
-            _notify("planning", "running", "Creating execution plan")
-            plan = await self._run_planning_phase_logged(goal)
-            results["plan"] = plan
-
-            results["phase_status"]["planning"] = self._output_status(plan)
-            if plan:
-                plan_details = {
-                    "query_tasks": len(plan.query_tasks),
-                    "profiling_tasks": len(plan.profiling_tasks),
-                }
-                self.logger.update_phase_status("Phase 1: Planning", "complete", plan_details)
-                msg = (
-                    f"Phase 1 complete - Created {len(plan.query_tasks)} query tasks "
-                    f"and {len(plan.profiling_tasks)} profiling tasks"
-                )
-                self.logger.log(msg, "success")
-                _notify("planning", "complete", msg, plan_details)
-            else:
-                self.logger.update_phase_status("Phase 1: Planning", "error")
-                self.logger.log("Phase 1 failed - Could not create execution plan", "error")
-                _notify("planning", "error", "Planning failed")
-                for phase in self.PHASES[1:]:
-                    results["phase_status"][phase] = "skipped"
-                results["error"] = "Workflow failed in phase(s): planning"
-                return results
-
-            if cancel_event is not None and cancel_event.is_set():
-                return _mark_cancelled()
-
-            # Phase 2: Investigation & Profiling
-            self.logger.log("Phase 2: Running queries and profiling data", "info")
-            self.logger.update_phase_status("Phase 2: Investigation", "running")
-            _notify("investigation", "running", "Running queries and profiling data")
-            investigation_results, profiling_results = await self._run_investigation_phase_logged(plan)
-            results["investigation_results"] = investigation_results
-            results["profiling_results"] = profiling_results
-
-            investigation_count = len(investigation_results) if investigation_results else 0
-            profiling_count = len(profiling_results) if profiling_results else 0
-            results["phase_status"]["investigation"] = self._investigation_status(
-                plan, investigation_results, profiling_results
+            results = await super().run_analysis(
+                goal,
+                progress_callback=_forward_progress,
+                cancel_event=cancel_event,
             )
+        except Exception as exc:  # pragma: no cover - base workflow already records errors
+            self.logger.log(f"Error: {exc}", "error")
+            raise
 
-            details = {
-                "investigation_tasks": investigation_count,
-                "profiling_tasks": profiling_count,
-            }
-            if results["phase_status"]["investigation"] == "success":
-                self.logger.update_phase_status("Phase 2: Investigation", "complete", details)
-                msg = f"Phase 2 complete - Executed {investigation_count} queries and generated {profiling_count} profiles"
-                self.logger.log(msg, "success")
-                _notify("investigation", "complete", msg, details)
-            else:
-                self.logger.update_phase_status("Phase 2: Investigation", "error", details)
-                self.logger.log("Phase 2 failed - Expected investigation results are missing", "error")
-                _notify("investigation", "error", "Investigation results missing", details)
+        if results.get("cancelled"):
+            self.logger.log("Workflow cancelled by user", "error")
+        elif results.get("success"):
+            self.logger.log("Analysis completed successfully!", "success")
+        else:
+            self.logger.log(str(results.get("error") or "Workflow failed"), "error")
 
-            if cancel_event is not None and cancel_event.is_set():
-                return _mark_cancelled()
-
-            # Phase 3: Analysis & Summarization
-            self.logger.log("Phase 3: Analyzing findings and identifying issues", "info")
-            self.logger.update_phase_status("Phase 3: Analysis", "running")
-            _notify("analysis", "running", "Analyzing findings and identifying issues")
-            analysis = await self._run_analysis_phase_logged(goal, plan, investigation_results, profiling_results)
-            results["analysis"] = analysis
-            results["phase_status"]["analysis"] = self._output_status(analysis)
-
-            if analysis:
-                analysis_details = {
-                    "issues_found": len(analysis.issues),
-                    "recommendations": len(analysis.recommendations),
-                }
-                self.logger.update_phase_status("Phase 3: Analysis", "complete", analysis_details)
-                msg = f"Phase 3 complete - Found {len(analysis.issues)} issues and created {len(analysis.recommendations)} recommendations"
-                self.logger.log(msg, "success")
-                _notify("analysis", "complete", msg, analysis_details)
-            else:
-                self.logger.update_phase_status("Phase 3: Analysis", "error")
-                self.logger.log("Phase 3 failed - Could not complete analysis", "error")
-                _notify("analysis", "error", "Analysis failed")
-
-            if cancel_event is not None and cancel_event.is_set():
-                return _mark_cancelled()
-
-            # Phase 4: Report Generation
-            self.logger.log("Phase 4: Generating final report", "info")
-            self.logger.update_phase_status("Phase 4: Reporting", "running")
-            _notify("reporting", "running", "Generating final report")
-            report = await self._run_reporting_phase_logged(goal, plan, investigation_results, profiling_results, analysis)
-            results["report"] = report
-            if getattr(self, "_last_report_path", None) is not None:
-                results["report_path"] = str(self._last_report_path)
-            results["phase_status"]["reporting"] = self._output_status(report)
-
-            if report:
-                self.logger.update_phase_status("Phase 4: Reporting", "complete")
-                self.logger.log("Phase 4 complete - Report generated successfully", "success")
-                _notify("reporting", "complete", "Report generated successfully")
-            else:
-                self.logger.update_phase_status("Phase 4: Reporting", "error")
-                self.logger.log("Phase 4 failed - Could not generate report", "error")
-                _notify("reporting", "error", "Reporting failed")
-
-            results["success"] = self._workflow_success(results["phase_status"])
-            if results["success"]:
-                self.logger.log("Analysis completed successfully!", "success")
-            else:
-                results["error"] = "Workflow failed in phase(s): " + ", ".join(
-                    self._failed_phases(results["phase_status"])
-                )
-                self.logger.log(results["error"], "error")
-
-            if hasattr(self, "_record_run_history"):
-                self._record_run_history(results)
-            self._save_results(results)
-
-            return results
-
-        except asyncio.CancelledError:
-            return _mark_cancelled()
-        except Exception as e:
-            self.logger.log(f"Error: {str(e)}", "error")
-            results["error"] = str(e)
-            for phase, status in results["phase_status"].items():
-                if status != "success":
-                    results["phase_status"][phase] = "failed"
-            import traceback
-            results["traceback"] = traceback.format_exc()
-            return results
+        return results
     
     async def _run_planning_phase_logged(self, goal: str):
         """Planning phase with logging."""
@@ -618,6 +519,7 @@ def build_session_settings(
     openai_api_key: Optional[str] = None,
     openai_base_url: Optional[str] = None,
     openai_model: Optional[str] = None,
+    openai_max_tokens: Optional[int] = None,
     alert_webhook_url: Optional[str] = None,
     alert_email_to: Optional[str] = None,
     alert_score_drop_threshold: Optional[float] = None,
@@ -656,6 +558,12 @@ def build_session_settings(
         updates["openai_api_key"] = openai_api_key.strip()
     if isinstance(openai_model, str) and openai_model.strip():
         updates["openai_model"] = openai_model.strip()
+    if (
+        isinstance(openai_max_tokens, (int, float))
+        and not isinstance(openai_max_tokens, bool)
+        and int(openai_max_tokens) > 0
+    ):
+        updates["openai_max_tokens"] = int(openai_max_tokens)
 
     if isinstance(alert_webhook_url, str) and alert_webhook_url.strip():
         updates["alert_webhook_url"] = alert_webhook_url.strip()
@@ -1015,12 +923,32 @@ def render_sidebar_settings(base_settings: Settings, reports_dir: Path) -> tuple
                         if isinstance(custom_upload_name, str) and custom_upload_name.strip()
                         else None
                     )
-                    info = load_uploaded_file_to_duckdb(
-                        bytes(raw_bytes),
-                        raw_name,
-                        target_duck,
-                        table_name=tbl_override,
+                    sig = compute_upload_signature(raw_name, bytes(raw_bytes), tbl_override)
+                    cached_sig = (
+                        st.session_state.get("last_upload_signature")
+                        if isinstance(st.session_state, dict)
+                        else getattr(st.session_state, "last_upload_signature", None)
                     )
+                    cached_info = (
+                        st.session_state.get("last_upload_info")
+                        if isinstance(st.session_state, dict)
+                        else getattr(st.session_state, "last_upload_info", None)
+                    )
+                    if (
+                        isinstance(cached_info, dict)
+                        and (sig == cached_sig or bool(getattr(st.session_state, "workflow_running", False)))
+                    ):
+                        info = cached_info
+                    else:
+                        info = load_uploaded_file_to_duckdb(
+                            bytes(raw_bytes),
+                            raw_name,
+                            target_duck,
+                            table_name=tbl_override,
+                        )
+                        if isinstance(st.session_state, dict):
+                            st.session_state["last_upload_signature"] = sig
+                            st.session_state["last_upload_info"] = info
                     uploaded_db_path = info["db_path"]
                     uploaded_table = info["table_name"]
                     st.success(
@@ -1028,6 +956,9 @@ def render_sidebar_settings(base_settings: Settings, reports_dir: Path) -> tuple
                     )
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Upload failed: {exc}")
+    elif isinstance(st.session_state, dict):
+        st.session_state.pop("last_upload_signature", None)
+        st.session_state.pop("last_upload_info", None)
 
     backend_choices = ["duckdb", "postgres", "snowflake"]
     default_backend_idx = (
@@ -1111,6 +1042,13 @@ def render_sidebar_settings(base_settings: Settings, reports_dir: Path) -> tuple
         value=base_settings.openai_model,
         key="sidebar_model_id",
     )
+    max_tokens_input = st.number_input(
+        "Max Output Tokens (0 = default)",
+        min_value=0,
+        max_value=65536,
+        value=int(base_settings.openai_max_tokens or 0),
+        key="sidebar_max_tokens",
+    )
 
     st.markdown("---")
     st.markdown("## 🔔 Alerts")
@@ -1150,6 +1088,7 @@ def render_sidebar_settings(base_settings: Settings, reports_dir: Path) -> tuple
         openai_api_key=api_key_input,
         openai_base_url=base_url_input,
         openai_model=model_input,
+        openai_max_tokens=max_tokens_input,
         alert_webhook_url=webhook_input,
         alert_email_to=email_to_input,
     )
