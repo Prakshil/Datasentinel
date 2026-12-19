@@ -403,3 +403,31 @@ def test_duckdb_dialect_rules_warn_against_reserved_keywords():
     rules_text = " ".join(get_sql_dialect_rules("duckdb")).lower()
     assert "unpivot" in rules_text
     assert "column" in rules_text
+
+
+def test_build_session_settings_openrouter_free_overrides_paid_host_model(tmp_path):
+    import streamlit_app
+
+    base = Settings.from_env(
+        load_env=False,
+        reports_dir=str(tmp_path),
+        openai_model="openai/gpt-5-mini",
+        openai_base_url="https://openrouter.ai/api/v1",
+        model_supports_structured_output=True,
+    )
+    free_auto = streamlit_app.build_session_settings(
+        base,
+        llm_provider="OpenRouter (Free)",
+        openai_model="openai/gpt-5-mini",
+        model_supports_structured_output=False,
+    )
+    assert free_auto.openai_base_url == "https://openrouter.ai/api/v1"
+    assert free_auto.openai_model == "openrouter/free"
+    assert free_auto.model_supports_structured_output is False
+
+    free_explicit = streamlit_app.build_session_settings(
+        base,
+        llm_provider="OpenRouter (Free)",
+        openai_model="z-ai/glm-5.3:free",
+    )
+    assert free_explicit.openai_model == "z-ai/glm-5.3:free"

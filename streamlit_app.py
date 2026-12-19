@@ -31,6 +31,7 @@ DEFAULT_REPORTS_DIR = _APP_SETTINGS.reports_dir
 
 _LLM_PROVIDER_BASE_URLS = {
     "OpenRouter": "https://openrouter.ai/api/v1",
+    "OpenRouter (Free)": "https://openrouter.ai/api/v1",
     "Ollama (Local)": "http://localhost:11434/v1",
 }
 
@@ -520,6 +521,7 @@ def build_session_settings(
     openai_base_url: Optional[str] = None,
     openai_model: Optional[str] = None,
     openai_max_tokens: Optional[int] = None,
+    model_supports_structured_output: Optional[bool] = None,
     alert_webhook_url: Optional[str] = None,
     alert_email_to: Optional[str] = None,
     alert_score_drop_threshold: Optional[float] = None,
@@ -558,12 +560,20 @@ def build_session_settings(
         updates["openai_api_key"] = openai_api_key.strip()
     if isinstance(openai_model, str) and openai_model.strip():
         updates["openai_model"] = openai_model.strip()
+    if llm_provider == "OpenRouter (Free)":
+        chosen_model = str(updates.get("openai_model") or base.openai_model or "").strip()
+        if not chosen_model or (
+            chosen_model != "openrouter/free" and not chosen_model.endswith(":free")
+        ):
+            updates["openai_model"] = "openrouter/free"
     if (
         isinstance(openai_max_tokens, (int, float))
         and not isinstance(openai_max_tokens, bool)
         and int(openai_max_tokens) > 0
     ):
         updates["openai_max_tokens"] = int(openai_max_tokens)
+    if isinstance(model_supports_structured_output, bool):
+        updates["model_supports_structured_output"] = model_supports_structured_output
 
     if isinstance(alert_webhook_url, str) and alert_webhook_url.strip():
         updates["alert_webhook_url"] = alert_webhook_url.strip()
@@ -1022,10 +1032,22 @@ def render_sidebar_settings(base_settings: Settings, reports_dir: Path) -> tuple
     st.markdown("## 🤖 LLM Provider")
     provider_input = st.selectbox(
         "Provider Preset",
-        options=["Use Host Environment", "OpenRouter", "OpenAI", "Ollama (Local)", "Custom"],
+        options=[
+            "Use Host Environment",
+            "OpenRouter (Free)",
+            "OpenRouter",
+            "OpenAI",
+            "Ollama (Local)",
+            "Custom",
+        ],
         index=0,
         key="sidebar_llm_provider",
     )
+    if hasattr(st, "caption") and provider_input in {"OpenRouter (Free)", "OpenRouter"}:
+        st.caption(
+            "Free OpenRouter tool-calling models ($0): `openrouter/free` (auto-router), "
+            "`z-ai/glm-5.3:free`, `nvidia/nemotron-3.5-super-vl:free`, `prime-intellect/intellect-4:free`."
+        )
     api_key_input = st.text_input(
         "API Key (session-only override)",
         value="",
@@ -1048,6 +1070,11 @@ def render_sidebar_settings(base_settings: Settings, reports_dir: Path) -> tuple
         max_value=65536,
         value=int(base_settings.openai_max_tokens or 0),
         key="sidebar_max_tokens",
+    )
+    structured_out_input = st.checkbox(
+        "Native structured output (uncheck if model rejects schema)",
+        value=base_settings.model_supports_structured_output,
+        key="sidebar_structured_output",
     )
 
     st.markdown("---")
@@ -1089,6 +1116,7 @@ def render_sidebar_settings(base_settings: Settings, reports_dir: Path) -> tuple
         openai_base_url=base_url_input,
         openai_model=model_input,
         openai_max_tokens=max_tokens_input,
+        model_supports_structured_output=structured_out_input,
         alert_webhook_url=webhook_input,
         alert_email_to=email_to_input,
     )
