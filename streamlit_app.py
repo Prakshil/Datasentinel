@@ -566,12 +566,16 @@ def build_session_settings(
             chosen_model != "openrouter/free" and not chosen_model.endswith(":free")
         ):
             updates["openai_model"] = "openrouter/free"
-    if (
-        isinstance(openai_max_tokens, (int, float))
-        and not isinstance(openai_max_tokens, bool)
-        and int(openai_max_tokens) > 0
-    ):
-        updates["openai_max_tokens"] = int(openai_max_tokens)
+    if isinstance(openai_max_tokens, (int, float)) and not isinstance(openai_max_tokens, bool):
+        if int(openai_max_tokens) > 0:
+            updates["openai_max_tokens"] = int(openai_max_tokens)
+        else:
+            updates["openai_max_tokens"] = None
+
+    if llm_provider == "OpenRouter (Free)":
+        effective_max = updates.get("openai_max_tokens", base.openai_max_tokens)
+        if effective_max is None or int(effective_max) < 4096:
+            updates["openai_max_tokens"] = 8192
     if isinstance(model_supports_structured_output, bool):
         updates["model_supports_structured_output"] = model_supports_structured_output
 

@@ -179,6 +179,11 @@ def test_model_factory_sets_max_tokens_for_openrouter_and_env(mocker, monkeypatc
     model_module.ModelFactory.get_model()
     assert client_cls.call_args.kwargs["max_tokens"] == 8192
 
+    monkeypatch.delenv("OPENAI_MAX_TOKENS", raising=False)
+    monkeypatch.setenv("OPENAI_MODEL", "openrouter/free")
+    model_module.ModelFactory.get_model()
+    assert client_cls.call_args.kwargs["max_tokens"] == 8192
+
 
 def test_extract_structured_output_falls_back_to_valid_json_text():
     payload = DataAgentReport(plan_goal="g", tasks_executed=[], next_steps=["n"])

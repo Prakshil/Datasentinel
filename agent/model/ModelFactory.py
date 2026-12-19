@@ -79,7 +79,9 @@ class ModelFactory:
         elif settings.openai_max_tokens is not None:
             kwargs["max_tokens"] = settings.openai_max_tokens
         elif base_url and "openrouter.ai" in base_url.lower():
-            # Prevent OpenRouter from reserving the model's full 65k output limit against credits.
-            kwargs["max_tokens"] = 4096
+            # Prevent OpenRouter from reserving full context on paid models while giving
+            # free reasoning models enough headroom for thinking + structured JSON output.
+            is_free_model = resolved_model == "openrouter/free" or resolved_model.endswith(":free")
+            kwargs["max_tokens"] = 8192 if is_free_model else 4096
 
         return OpenAIChatCompletionClient(**kwargs)

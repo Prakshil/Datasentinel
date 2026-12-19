@@ -431,3 +431,28 @@ def test_build_session_settings_openrouter_free_overrides_paid_host_model(tmp_pa
         openai_model="z-ai/glm-5.3:free",
     )
     assert free_explicit.openai_model == "z-ai/glm-5.3:free"
+
+
+def test_build_session_settings_zero_max_tokens_clears_host_cap_and_free_clears_low_cap(tmp_path):
+    import streamlit_app
+
+    base = Settings.from_env(
+        load_env=False,
+        reports_dir=str(tmp_path),
+        openai_model="openai/gpt-5-mini",
+        openai_base_url="https://openrouter.ai/api/v1",
+        openai_max_tokens=1200,
+    )
+    reset_to_default = streamlit_app.build_session_settings(
+        base,
+        llm_provider="Use Host Environment",
+        openai_max_tokens=0,
+    )
+    assert reset_to_default.openai_max_tokens is None
+
+    free_preset = streamlit_app.build_session_settings(
+        base,
+        llm_provider="OpenRouter (Free)",
+        openai_max_tokens=1200,
+    )
+    assert free_preset.openai_max_tokens == 8192
