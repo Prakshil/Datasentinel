@@ -36,7 +36,7 @@ from autogen_agentchat.ui import Console
 from pydantic import BaseModel, ValidationError
 
 from agent.config import Settings
-from agent.DataAgent import DataAgent, DataAgentReport
+from agent.DataAgent import DataAgent, DataAgentReport, QueryExecution
 from agent.DataProfilingAgent import (
     DataProfilingAgent,
     DataProfilingReport,
@@ -46,14 +46,14 @@ from agent.history import QualityHistoryStore, compute_quality_score
 from agent.html_sanitizer import sanitize_report_html
 from agent.model.ModelFactory import ModelFactory
 from agent.observability import prune_old_runs, reset_run_context, set_run_context
-from agent.PlannerAgent import DataQualityPlan, PlannerAgent
+from agent.PlannerAgent import DataQualityPlan, PlannerAgent, ProfilingTask, QueryTask
 from agent.prompts import PROMPT_VERSION
 from agent.report_charts import collect_dataset_metrics, generate_report_charts
 from agent.report_renderer import enrich_report_html
 from agent.ReportAgent import ReportAgent, ReportResponse
 from agent.resilience import retry_async
 from agent.schema import load_effective_schema
-from agent.SummarizerAgent import DataQualityAgentReport, SummarizerAgent
+from agent.SummarizerAgent import DataQualityAgentReport, DataQualityIssue, SummarizerAgent
 from agent.tool.QueryEngineFactory import get_query_engine
 from agent.tool.SnowflakeDataProfilingTool import SnowflakeDataProfilingTool
 from agent.tool.SnowflakeQueryToolFactory import SnowflakeQueryToolFactory
@@ -750,6 +750,136 @@ class Orchestrator:
         finally:
             reset_run_context(ctx_tokens)
     
+    def _build_fallback_plan(self, goal: str) -> DataQualityPlan:
+        """Create a deterministic schema-grounded DataQualityPlan when LLM JSON parsing fails."""
+        schema = getattr(self, "schema", None) or {}
+        table_name = str(schema.get("table_name") or "target_table")
+        cols = [str(c.get("name")) for c in (schema.get("columns") or []) if isinstance(c, dict) and c.get("name")]
+        col_list = ", ".join(cols[:8]) if cols else "all columns"
+        return DataQualityPlan(
+            goal=goal,
+            query_tasks=[
+                QueryTask(goal=f"Count NULL, empty string, and literal 'null'/ERROR/UNKNOWN values across {col_list} in {table_name}"),
+                QueryTask(goal=f"Check duplicate records and primary key uniqueness in {table_name}"),
+                QueryTask(goal=f"Check invalid numeric/date casts and out-of-range values across {col_list} in {table_name}"),
+            ],
+            profiling_tasks=[
+                ProfilingTask(goal=f"Generate full statistical profile for {table_name}")
+            ],
+            execution_sequence=["query_1", "query_2", "query_3", "profile_1"],
+            success_criteria=[
+                f"Quantify missing/dirty values across {table_name}",
+                f"Generate statistical profile for {table_name}",
+            ],
+        )
+
+    def _build_fallback_analysis(self, goal: str) -> Optional[DataQualityAgentReport]:
+        """Build a quantified DataQualityAgentReport from live dataset metrics when Summarizer JSON fails."""
+        engine = getattr(self, "_query_engine", None)
+        schema = getattr(self, "schema", None)
+        metrics = collect_dataset_metrics(engine, schema) if engine is not None else None
+        if not metrics:
+            return None
+
+        table_name = str(metrics.get("table_name") or "table")
+        total_rows = int(metrics.get("row_count") or 0)
+        dup_rows = int(metrics.get("duplicate_rows") or 0)
+        issues: list[DataQualityIssue] = []
+        recs: list[str] = []
+
+        if dup_rows > 0:
+            issues.append(
+                DataQualityIssue(
+                    type="Duplicate Rows",
+                    severity="High",
+                    evidence_query=f'SELECT COUNT(*) FROM "{table_name}"',
+                    evidence_description=f"Found {dup_rows} exact duplicate row(s) out of {total_rows} audited rows in {table_name}.",
+                )
+            )
+            recs.append(f"Deduplicate {table_name} ({dup_rows} duplicate rows detected).")
+
+        for col in metrics.get("columns", []):
+            col_name = str(col["name"])
+            null_cnt = int(col.get("null_count") or 0) + int(col.get("empty_count") or 0)
+            anom_cnt = int(col.get("anomaly_count") or 0)
+            parse_cnt = int(col.get("non_numeric_count") or 0) + int(col.get("invalid_date_count") or 0)
+            dirty_total = null_cnt + anom_cnt
+            if dirty_total > 0:
+                sev = "High" if (dirty_total / max(total_rows, 1)) >= 0.05 else "Medium"
+                issues.append(
+                    DataQualityIssue(
+                        type=f"Missing / Dirty Strings ({col_name})",
+                        severity=sev,
+                        evidence_query=f'SELECT COUNT(*) FROM "{table_name}" WHERE "{col_name}" IS NULL',
+                        evidence_description=(
+                            f'Column "{col_name}" has {null_cnt} SQL NULL/empty and {anom_cnt} sentinel anomaly values '
+                            f'(valid={col.get("valid_pct")}%).'
+                        ),
+                    )
+                )
+            if parse_cnt > 0:
+                issues.append(
+                    DataQualityIssue(
+                        type=f"Type / Parse Failures ({col_name})",
+                        severity="High",
+                        evidence_query=f'SELECT "{col_name}" FROM "{table_name}" LIMIT 20',
+                        evidence_description=(
+                            f'Column "{col_name}" ({col.get("inferred_kind")}) has {parse_cnt} non-convertible values.'
+                        ),
+                    )
+                )
+
+        if not issues:
+            issues.append(
+                DataQualityIssue(
+                    type="Baseline Audit Clean",
+                    severity="Low",
+                    evidence_query=f'SELECT COUNT(*) FROM "{table_name}"',
+                    evidence_description=f"Audited {total_rows} rows across {metrics.get('column_count')} columns with no missing or dirty values detected.",
+                )
+            )
+            recs.append("Maintain scheduled quality checks to catch future regressions.")
+        else:
+            recs.append(f"Clean sentinel strings ('null', ERROR, UNKNOWN) and enforce typed columns on {table_name}.")
+
+        summary = (
+            f"Audited {total_rows} rows and {metrics.get('column_count')} columns in {table_name} "
+            f"(duplicates={dup_rows}); identified {len(issues)} quantified data quality finding(s)."
+        )
+        return DataQualityAgentReport(
+            summary=summary,
+            issues=issues[:15],
+            recommendations=recs,
+            required_followup_queries=[],
+            analysis_complete=True,
+        )
+
+    async def _run_plain_json_fallback(
+        self, agent_name: str, model_client: Any, system_msg: str, task: str, expected_type: type[BaseModel]
+    ) -> Optional[Any]:
+        """Retry an agent call once without strict response_format JSON schema."""
+        if model_client is None:
+            return None
+        fallback_agent = AssistantAgent(
+            name=agent_name,
+            model_client=model_client,
+            system_message=(
+                f"{system_msg}\n\nCRITICAL: Respond with ONLY a valid JSON object matching the "
+                f"{expected_type.__name__} schema. Do not wrap in markdown headings."
+            ),
+            reflect_on_tool_use=False,
+            model_client_stream=False,
+            output_content_type=None,
+        )
+        team = RoundRobinGroupChat(
+            [fallback_agent],
+            termination_condition=MaxMessageTermination(max_messages=2),
+        )
+        res = await self._run_team_with_resilience(
+            team, task, cancel_event=getattr(self, "_active_cancel_event", None)
+        )
+        return extract_structured_output(res.messages, expected_type)
+
     async def _run_planning_phase(self, goal: str) -> Optional[DataQualityPlan]:
         """
         Phase 1: Create execution plan using PlannerAgent.
@@ -760,8 +890,8 @@ class Orchestrator:
         Returns:
             DataQualityPlan object or None if planning failed
         """
+        task = f"Create a comprehensive execution plan for this data quality goal: {goal}"
         try:
-            
             # Create a single-agent team for planning
             termination = self._phase_termination(DataQualityPlan)
             team = RoundRobinGroupChat(
@@ -771,7 +901,6 @@ class Orchestrator:
             )
 
             # Run planning with retry/timeout resilience
-            task = f"Create a comprehensive execution plan for this data quality goal: {goal}"
             result = await self._run_team_with_resilience(
                 team,
                 task,
@@ -786,8 +915,29 @@ class Orchestrator:
 
             print("⚠️ Warning: Could not extract plan from planner response")
             return None
-            
+
         except Exception as e:
+            if self._is_recoverable_report_error(e):
+                print(f"⚠️ Structured planning output failed ({e}); trying plain-JSON / schema fallback...")
+                try:
+                    model_client = getattr(self.planner_agent, "_model_client", None)
+                    recovered = await self._run_plain_json_fallback(
+                        getattr(self.planner_agent, "name", "PlannerAgent"),
+                        model_client,
+                        "You are the PlannerAgent. Output valid DataQualityPlan JSON.",
+                        task,
+                        DataQualityPlan,
+                    )
+                    if recovered is not None:
+                        return recovered
+                except Exception:
+                    pass
+                fallback_plan = self._build_fallback_plan(goal)
+                print(
+                    f"✅ Using schema-grounded fallback plan: "
+                    f"{len(fallback_plan.query_tasks)} query tasks, {len(fallback_plan.profiling_tasks)} profiling tasks"
+                )
+                return fallback_plan
             print(f"❌ Planning phase failed: {str(e)}")
             raise
     
@@ -998,6 +1148,37 @@ class Orchestrator:
                         print(f"    ❌ Query task failed with error: {str(result)}")
                     elif isinstance(result, DataAgentReport):
                         all_investigation_results.append(result)
+
+            if plan.query_tasks and not all_investigation_results:
+                engine = getattr(self, "_query_engine", None)
+                schema = getattr(self, "schema", None) or {}
+                table_name = str(schema.get("table_name") or "").strip()
+                if engine is not None and table_name:
+                    safe_tbl = table_name.replace('"', '""')
+                    q_fn = SnowflakeQueryToolFactory(
+                        query_engine=engine,
+                        max_result_rows=getattr(getattr(self, "settings", None), "query_max_result_rows", 50),
+                    ).create_query_tool()._func
+                    baseline_sql = f'SELECT COUNT(*) AS total_rows FROM "{safe_tbl}"'
+                    outcome = q_fn(baseline_sql, "Baseline row count check", "dict")
+                    if outcome.get("success"):
+                        rows = list(outcome.get("data") or [])
+                        all_investigation_results.append(
+                            DataAgentReport(
+                                plan_goal=plan.query_tasks[0].goal,
+                                tasks_executed=[
+                                    QueryExecution(
+                                        investigation_goal="Baseline row count & schema completeness check",
+                                        sql_query=baseline_sql,
+                                        row_count=int(outcome.get("row_count") or len(rows)),
+                                        sample_data=json.dumps(rows[:10], default=str),
+                                        summary=f"Executed baseline row count on {table_name}: {rows}",
+                                    )
+                                ],
+                                next_steps=[],
+                            )
+                        )
+                        print("    ✅ Completed deterministic SQL baseline fallback")
             
             # Execute all profiling tasks concurrently
             all_profiling_results: list[DataProfilingReport] = []
@@ -1055,7 +1236,7 @@ class Orchestrator:
         try:
             # Create analysis task with results from investigation phase
             task = self._create_analysis_task(goal, plan, investigation_results, profiling_results)
-            
+
             # Create single-agent team for summarization
             termination = self._phase_termination(DataQualityAgentReport)
             team = RoundRobinGroupChat(
@@ -1078,8 +1259,27 @@ class Orchestrator:
 
             print("⚠️ Warning: Could not extract analysis from summarizer response")
             return None
-            
+
         except Exception as e:
+            if self._is_recoverable_report_error(e):
+                print(f"⚠️ Structured analysis output failed ({e}); trying plain-JSON / metrics fallback...")
+                try:
+                    model_client = getattr(self.summarizer_agent, "_model_client", None)
+                    recovered = await self._run_plain_json_fallback(
+                        getattr(self.summarizer_agent, "name", "SummarizerAgent"),
+                        model_client,
+                        "You are the SummarizerAgent. Output valid DataQualityAgentReport JSON.",
+                        task,
+                        DataQualityAgentReport,
+                    )
+                    if recovered is not None:
+                        return recovered
+                except Exception:
+                    pass
+                fallback_analysis = self._build_fallback_analysis(goal)
+                if fallback_analysis is not None:
+                    print(f"✅ Using quantified metrics fallback analysis: {len(fallback_analysis.issues)} issues")
+                    return fallback_analysis
             print(f"❌ Analysis phase failed: {str(e)}")
             raise
     

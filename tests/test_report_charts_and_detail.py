@@ -223,3 +223,48 @@ async def test_orchestrator_executes_pending_sql_and_profiles_when_llm_skips_too
     assert "5" in inv[0].tasks_executed[0].sample_data
     assert prof is not None and len(prof[0].tasks_executed) == 1
     assert prof[0].tasks_executed[0].row_count == 5
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_recovers_when_planner_and_summarizer_hit_validation_error(mocker, tmp_path, monkeypatch):
+    """When a free model emits Markdown instead of strict JSON, Planning & Analysis recover cleanly."""
+    from pydantic import ValidationError
+
+    engine = _build_dirty_cafe_db(tmp_path / "cafe_val_err.duckdb", monkeypatch)
+    settings = Settings.from_env(
+        load_env=False,
+        db_backend="duckdb",
+        duckdb_path=str(tmp_path / "cafe_val_err.duckdb"),
+        duckdb_bootstrap_sample=False,
+        target_table="dirty_cafe_sales",
+        reports_dir=str(tmp_path / "reports"),
+        history_enabled=False,
+    )
+    orch = Orchestrator(
+        settings=settings,
+        model_client=__import__("tests.test_e2e_workflow", fromlist=["DeterministicWorkflowModelClient"]).DeterministicWorkflowModelClient(table_name="dirty_cafe_sales"),
+        query_engine=engine,
+    )
+
+    try:
+        DataQualityPlan.model_validate_json("### Execution Plan: not json")
+    except ValidationError as sample_exc:
+        val_err = sample_exc
+
+    async def always_validation_error(team, task, **kwargs):
+        raise val_err
+
+    mocker.patch.object(orch, "_run_team_with_resilience", side_effect=always_validation_error)
+
+    try:
+        plan = await orch._run_planning_phase("Audit dirty_cafe_sales")
+        assert plan is not None
+        assert len(plan.query_tasks) >= 2
+        assert len(plan.profiling_tasks) == 1
+
+        analysis = await orch._run_analysis_phase("Audit dirty_cafe_sales", plan, None, None)
+        assert analysis is not None
+        assert analysis.analysis_complete is True
+        assert len(analysis.issues) >= 1
+    finally:
+        engine.close()
