@@ -6,6 +6,7 @@ Users can input goals and monitor the 4-phase execution in real-time.
 """
 
 import asyncio
+import base64
 import json
 import queue
 import threading
@@ -699,6 +700,24 @@ def render_saved_runs_viewer(reports_dir: Path | str) -> None:
 
     if isinstance(analysis, dict) and analysis.get("summary"):
         st.info(analysis["summary"])
+    if isinstance(analysis, dict) and analysis.get("issues") and hasattr(st, "dataframe"):
+        st.markdown("#### ⚠️ Issues Found")
+        st.dataframe(
+            [
+                {
+                    "Severity": it.get("severity"),
+                    "Type": it.get("type"),
+                    "Evidence": it.get("evidence_description"),
+                }
+                for it in analysis.get("issues", [])
+                if isinstance(it, dict)
+            ]
+        )
+
+    dm = chosen.get("dataset_metrics")
+    if isinstance(dm, dict) and dm.get("columns") and hasattr(st, "dataframe"):
+        st.markdown("#### 📊 Column Quality Summary")
+        st.dataframe(dm["columns"])
 
     html_path = _resolve_saved_html_path(chosen, root)
     if html_path is not None:
@@ -1127,8 +1146,30 @@ def render_sidebar_settings(base_settings: Settings, reports_dir: Path) -> tuple
     return session_settings, bool(alert_on_complete is True)
 
 
+def _render_charts_block(charts: Any) -> None:
+    """Render generated PNG data-URI charts directly inside Streamlit."""
+    if not isinstance(charts, dict) or not charts or not hasattr(st, "image"):
+        return
+    st.markdown("#### 📈 Visual Analytics & Graphs")
+    labels = {
+        "issues_summary": "Quality Score & Issue Severity",
+        "completeness": "Column Completeness & Dirty Strings",
+        "numeric_distributions": "Numeric Value Distributions",
+        "categorical_breakdown": "Categorical Value Breakdown",
+    }
+    for key in ("issues_summary", "completeness", "numeric_distributions", "categorical_breakdown"):
+        uri = charts.get(key)
+        if not isinstance(uri, str) or not uri.startswith("data:image/png;base64,"):
+            continue
+        try:
+            raw_png = base64.b64decode(uri.split(",", 1)[1])
+            st.image(raw_png, caption=labels.get(key, key), use_container_width=True)
+        except Exception:
+            continue
+
+
 def _render_workflow_summary(results: Dict[str, Any], reports_dir: Path) -> None:
-    """Render completion summary, metrics, Executive Summary, and HTML path."""
+    """Render completion summary, metrics, Executive Summary, charts, and HTML path."""
     if results.get("cancelled"):
         st.warning("🛑 Workflow cancelled before completion.")
         return
@@ -1142,17 +1183,47 @@ def _render_workflow_summary(results: Dict[str, Any], reports_dir: Path) -> None
             st.markdown("---")
             st.markdown("### 📋 Summary")
 
-            col1, col2, col3 = st.columns(3)
+            col1, col2, col3, col4 = st.columns(4)
             with col1:
-                st.metric("Issues Found", len(analysis.issues) if hasattr(analysis, "issues") else 0)
+                score_val = results.get("quality_score")
+                st.metric("Quality Score", f"{score_val}/100" if score_val is not None else "N/A")
             with col2:
-                st.metric("Recommendations", len(analysis.recommendations) if hasattr(analysis, "recommendations") else 0)
+                st.metric("Issues Found", len(analysis.issues) if hasattr(analysis, "issues") else 0)
             with col3:
+                st.metric("Recommendations", len(analysis.recommendations) if hasattr(analysis, "recommendations") else 0)
+            with col4:
                 st.metric("Follow-up Queries", len(analysis.required_followup_queries) if hasattr(analysis, "required_followup_queries") else 0)
 
             if hasattr(analysis, "summary"):
                 st.markdown("#### Executive Summary")
                 st.info(analysis.summary)
+
+            issues = getattr(analysis, "issues", None) or []
+            if issues and hasattr(st, "dataframe"):
+                st.markdown("#### ⚠️ Identified Issues")
+                st.dataframe(
+                    [
+                        {
+                            "Severity": getattr(it, "severity", ""),
+                            "Type": getattr(it, "type", ""),
+                            "Evidence": getattr(it, "evidence_description", ""),
+                        }
+                        for it in issues
+                    ]
+                )
+
+            recs = getattr(analysis, "recommendations", None) or []
+            if recs:
+                st.markdown("#### 💡 Recommendations")
+                for idx, rec in enumerate(recs, 1):
+                    st.markdown(f"{idx}. {rec}")
+
+        dm = results.get("dataset_metrics")
+        if isinstance(dm, dict) and dm.get("columns") and hasattr(st, "dataframe"):
+            st.markdown("#### 📊 Column-by-Column Breakdown")
+            st.dataframe(dm["columns"])
+
+        _render_charts_block(results.get("charts"))
 
         if results.get("report"):
             html_reports = sorted(
@@ -1164,6 +1235,20 @@ def _render_workflow_summary(results: Dict[str, Any], reports_dir: Path) -> None
                 st.markdown("---")
                 st.markdown("### 📄 Generated Reports")
                 st.success(f"Report saved to: `{html_reports[0]}`")
+
+            prof_reports = sorted(
+                reports_dir.glob("*_profile_*.html"),
+                key=lambda x: x.stat().st_mtime,
+                reverse=True,
+            )
+            if prof_reports and hasattr(st, "download_button"):
+                st.download_button(
+                    "📥 Download Detailed ydata-profiling Report",
+                    data=prof_reports[0].read_text(encoding="utf-8", errors="replace"),
+                    file_name=prof_reports[0].name,
+                    mime="text/html",
+                    key="download_latest_profiling_html",
+                )
     else:
         st.error(f"❌ Workflow failed: {results.get('error', 'Unknown error')}")
         if results.get("traceback"):

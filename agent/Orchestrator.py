@@ -37,18 +37,26 @@ from pydantic import BaseModel, ValidationError
 
 from agent.config import Settings
 from agent.DataAgent import DataAgent, DataAgentReport
-from agent.DataProfilingAgent import DataProfilingAgent, DataProfilingReport
+from agent.DataProfilingAgent import (
+    DataProfilingAgent,
+    DataProfilingReport,
+    DataProfilingTasksExecuted,
+)
 from agent.history import QualityHistoryStore, compute_quality_score
 from agent.html_sanitizer import sanitize_report_html
 from agent.model.ModelFactory import ModelFactory
 from agent.observability import prune_old_runs, reset_run_context, set_run_context
 from agent.PlannerAgent import DataQualityPlan, PlannerAgent
 from agent.prompts import PROMPT_VERSION
+from agent.report_charts import collect_dataset_metrics, generate_report_charts
+from agent.report_renderer import enrich_report_html
 from agent.ReportAgent import ReportAgent, ReportResponse
 from agent.resilience import retry_async
 from agent.schema import load_effective_schema
 from agent.SummarizerAgent import DataQualityAgentReport, SummarizerAgent
 from agent.tool.QueryEngineFactory import get_query_engine
+from agent.tool.SnowflakeDataProfilingTool import SnowflakeDataProfilingTool
+from agent.tool.SnowflakeQueryToolFactory import SnowflakeQueryToolFactory
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _HTML_FENCE_RE = re.compile(r"```(?:html)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -542,6 +550,7 @@ class Orchestrator:
                         message=f"Phase {ph} cancelled",
                     )
             results["finished_at"] = datetime.now(timezone.utc).isoformat()
+            self._record_run_history(results)
             self._save_results(results)
             return results
 
@@ -687,6 +696,10 @@ class Orchestrator:
             results["report"] = report
             if getattr(self, "_last_report_path", None) is not None:
                 results["report_path"] = str(self._last_report_path)
+            if getattr(self, "_last_charts", None):
+                results["charts"] = self._last_charts
+            if getattr(self, "_last_dataset_metrics", None) is not None:
+                results["dataset_metrics"] = self._last_dataset_metrics
             phase_status["reporting"] = self._output_status(report)
             self._emit_progress(
                 progress_callback,
@@ -729,6 +742,7 @@ class Orchestrator:
             import traceback
             results["traceback"] = traceback.format_exc()
             try:
+                self._record_run_history(results)
                 self._save_results(results)
             except Exception:
                 pass
@@ -777,6 +791,114 @@ class Orchestrator:
             print(f"❌ Planning phase failed: {str(e)}")
             raise
     
+    @staticmethod
+    def _had_tool_execution(messages: Sequence[Any]) -> bool:
+        """Return True if AutoGen recorded any real tool call or tool execution result."""
+        for msg in messages:
+            if isinstance(msg, ToolCallSummaryMessage):
+                return True
+            if type(msg).__name__ in {"ToolCallExecutionEvent", "FunctionExecutionResultMessage"}:
+                return True
+        return False
+
+    def _hydrate_unexecuted_query_report(
+        self, report: DataAgentReport, messages: Sequence[Any]
+    ) -> DataAgentReport:
+        """Execute LLM-drafted SQL queries when the model returned a report without calling tools."""
+        engine = getattr(self, "_query_engine", None)
+        if engine is None or self._had_tool_execution(messages):
+            return report
+
+        max_rows = getattr(getattr(self, "settings", None), "query_max_result_rows", 50)
+        query_fn = SnowflakeQueryToolFactory(
+            query_engine=engine, max_result_rows=max_rows
+        ).create_query_tool()._func
+
+        updated_tasks = []
+        for ex in report.tasks_executed:
+            summary_lower = (ex.summary or "").lower()
+            looks_pending = (
+                ex.row_count == 0
+                and (
+                    not (ex.sample_data or "").strip()
+                    or "pending" in summary_lower
+                    or "awaiting" in summary_lower
+                    or "will later" in summary_lower
+                )
+            )
+            if looks_pending and (ex.sql_query or "").strip():
+                outcome = query_fn(ex.sql_query, ex.investigation_goal, "dict")
+                if outcome.get("success"):
+                    rows = list(outcome.get("data") or [])
+                    rc = int(outcome.get("row_count") or len(rows))
+                    sample_str = json.dumps(rows[:10], default=str, ensure_ascii=False)
+                    updated_tasks.append(
+                        ex.model_copy(
+                            update={
+                                "row_count": rc,
+                                "sample_data": sample_str,
+                                "summary": f"Executed query against database: returned {rc} row(s).",
+                            }
+                        )
+                    )
+                    continue
+                err = str(outcome.get("error") or "Query failed")
+                updated_tasks.append(
+                    ex.model_copy(
+                        update={
+                            "row_count": 0,
+                            "sample_data": "",
+                            "summary": f"Query execution error: {err}",
+                        }
+                    )
+                )
+                continue
+            updated_tasks.append(ex)
+
+        return report.model_copy(update={"tasks_executed": updated_tasks})
+
+    def _run_deterministic_profiling(self, purpose: str) -> Optional[DataProfilingReport]:
+        """Run ydata-profiling directly on the active table when DataProfilingAgent skipped tools."""
+        engine = getattr(self, "_query_engine", None)
+        schema = getattr(self, "schema", None) or {}
+        table_name = str(schema.get("table_name") or "").strip()
+        if engine is None or not table_name:
+            return None
+
+        max_rows = getattr(getattr(self, "settings", None), "profiling_max_rows", 100_000)
+        profiler = SnowflakeDataProfilingTool(
+            reports_dir=str(self.reports_dir),
+            max_rows=max_rows,
+            query_engine=engine,
+        )
+        safe_table = table_name.replace('"', '""')
+        sql = f'SELECT * FROM "{safe_table}"'
+        res = profiler.profile_data(
+            query=sql,
+            table_name=table_name,
+            goal=purpose,
+            generate_html=True,
+            generate_json=True,
+            minimal_mode=True,
+        )
+        if not res.get("success"):
+            return None
+
+        return DataProfilingReport(
+            plan_goal=purpose,
+            tasks_executed=[
+                DataProfilingTasksExecuted(
+                    task_purpose=purpose,
+                    query_or_dataset=table_name,
+                    row_count=int(res.get("row_count") or 0),
+                    column_count=int(res.get("column_count") or 0),
+                    html_report_path=str(res.get("html_report") or ""),
+                    json_report_path=str(res.get("json_report") or ""),
+                )
+            ],
+            next_steps=[],
+        )
+
     async def _run_investigation_phase(
         self,
         plan: Optional[DataQualityPlan]
@@ -824,6 +946,7 @@ class Orchestrator:
 
                 report = extract_structured_output(result.messages, DataAgentReport)
                 if report:
+                    report = self._hydrate_unexecuted_query_report(report, result.messages)
                     print(f"    ✅ Completed query task: {query_task.goal}")
                     return report
 
@@ -889,6 +1012,14 @@ class Orchestrator:
                         print(f"    ❌ Profiling task failed with error: {str(result)}")
                     elif isinstance(result, DataProfilingReport):
                         all_profiling_results.append(result)
+
+            if plan.profiling_tasks and not any(
+                getattr(rep, "tasks_executed", None) for rep in all_profiling_results
+            ):
+                fallback_prof = self._run_deterministic_profiling(plan.profiling_tasks[0].goal)
+                if fallback_prof is not None:
+                    all_profiling_results = [fallback_prof]
+                    print("    ✅ Completed deterministic profiling fallback")
             
             # Combine all results
             combined_investigation = all_investigation_results if all_investigation_results else None
@@ -1077,12 +1208,38 @@ class Orchestrator:
             if response is None or not response.html:
                 response = await self._run_reporting_fallback(task, report_agent_name)
 
-            if response and response.html:
-                sanitized_html = sanitize_report_html(response.html)
-                report_path = self._save_html_report(sanitized_html, goal)
+            engine = getattr(self, "_query_engine", None)
+            schema = getattr(self, "schema", None)
+            dataset_metrics = collect_dataset_metrics(engine, schema) if engine is not None else None
+            q_score = compute_quality_score(analysis, success=bool(analysis))
+            charts = generate_report_charts(dataset_metrics, analysis=analysis, quality_score=q_score)
+            self._last_charts = charts
+            self._last_dataset_metrics = dataset_metrics
+
+            profiling_links = [
+                self._relative_report_path(prof.html_report_path)
+                for rep in (profiling_results or [])
+                for prof in (getattr(rep, "tasks_executed", []) or [])
+                if getattr(prof, "html_report_path", "")
+            ]
+
+            base_html = response.html if (response and response.html) else ""
+            if base_html or dataset_metrics or charts:
+                enriched_html = enrich_report_html(
+                    base_html,
+                    goal=goal,
+                    metrics=dataset_metrics,
+                    charts=charts,
+                    analysis=analysis,
+                    quality_score=q_score,
+                    investigation_results=investigation_results,
+                    profiling_results=profiling_results,
+                    profiling_links=profiling_links,
+                )
+                report_path = self._save_html_report(enriched_html, goal)
                 self._last_report_path = report_path
                 print(f"✅ Report generated and saved to: {report_path}")
-                return sanitized_html
+                return enriched_html
 
             print("⚠️ Warning: Could not extract report from report agent response")
             return None
@@ -1115,6 +1272,8 @@ class Orchestrator:
                     task += f"\nQuery {query_num}: {execution.investigation_goal}\n"
                     task += f"  SQL: {execution.sql_query}\n"
                     task += f"  Rows: {execution.row_count}\n"
+                    if getattr(execution, "sample_data", ""):
+                        task += f"  Sample Data: {str(execution.sample_data)[:1500]}\n"
                     task += f"  Summary: {execution.summary}\n"
                     query_num += 1
         
@@ -1297,6 +1456,16 @@ class Orchestrator:
 
         if results.get("report_path"):
             json_results["report_path"] = results["report_path"]
+
+        if results.get("dataset_metrics"):
+            dm = results["dataset_metrics"]
+            json_results["dataset_metrics"] = {
+                "table_name": dm.get("table_name"),
+                "row_count": dm.get("row_count"),
+                "column_count": dm.get("column_count"),
+                "duplicate_rows": dm.get("duplicate_rows"),
+                "columns": dm.get("columns", []),
+            }
 
         if results.get("error"):
             json_results["error"] = results["error"]
